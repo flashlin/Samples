@@ -1,5 +1,8 @@
-integrated_multimodal_description: [Shot 1] Live-action, epic cinematic, a slow push-in through a dim, dusty server room overgrown with thick cobwebs, a single ancient computer monitor glowing at the center of the frame showing a progress bar stuck at "99%", a skeleton in an office chair slumped in front of it with one bony finger still on the mouse, dust drifting through a shaft of cold light. A deep, gravelly movie-trailer narrator (S1) says off-screen: <d>[English] In a world where your render outlived you...</d>
-
-overall_soundscape: A low electrical hum, the slow creak of the office chair, and a single cooling fan rattling and winding down.
+<char1.png>
+A continuous, ultra-smooth 90-second single-take orbital camera movement along a transparent dome-shaped path around the central subject from the image, keeping the subject perfectly centered throughout.
+[00:00-00:30] The camera starts at eye-level and glides slowly in a full 360-degree horizontal circle around the subject to capture its complete side profile.
+[00:30-01:00] Without cutting, the camera smoothly rises to a high-angle 45-degree downward tilt, completing a second full 360-degree orbit to capture the top surface and upper structure.
+[01:00-01:30] The camera then descends to a low-angle near the ground, tilting slightly upward for a third 360-degree orbit to reveal the bottom edges and underside details, followed by a slow, smooth push-in close-up gliding across the subject's fine textures and intricate details.
+Photogrammetry scan style, constant studio lighting, completely static background, zero motion blur, sharp focus across the entire frame, high geometric consistency, photorealistic, 4k, 60fps.
 
 non_diegetic_music: Ominous low brass and taiko drums build slowly.
