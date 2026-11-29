@@ -104,6 +104,8 @@ ACTION_DESCRIPTIONS: Dict[str, str] = {
     "walk_right_to_left": "walking smoothly from right to left across the foreground",
     "turn_and_face": "pausing, turning smoothly to face the camera with natural posture",
     "idle_talk": "standing naturally with subtle conversational gestures and head movement",
+    "martial_duel_left": "engaged in an intense martial arts sparring duel, circling and trading hard punches, blocks, and kicks",
+    "martial_duel_right": "engaged in an intense martial arts sparring duel, sidestepping, parrying, and countering with crisp strikes and high kicks",
 }
 
 
@@ -274,10 +276,15 @@ def compose_stage2_prompt(
             detail = ch.get("fine_detail", "").strip()
             desc_parts = [x for x in (base, detail) if x]
             region = str(b.get("start_region", "in the frame"))
-            motion = str(b.get("motion_summary", "")).strip()
-            if not motion:
-                action_key = ch.get("action", "").strip()
+            action_key = ch.get("action", "").strip()
+            if action_key.startswith("martial_duel"):
                 motion = ACTION_DESCRIPTIONS.get(action_key, action_key.replace("_", " "))
+                if b.get("end_region") and b.get("end_region") != region:
+                    motion = f"{motion}, circling and shifting from {region} toward {b['end_region']}"
+            else:
+                motion = str(b.get("motion_summary", "")).strip()
+                if not motion:
+                    motion = ACTION_DESCRIPTIONS.get(action_key, action_key.replace("_", " "))
             who = ", ".join(desc_parts) if desc_parts else f"subject {cname}"
             clause = f"{region}, {who}"
             if motion:
@@ -442,6 +449,16 @@ def run_stage2_render(
     stage2_cfg["seed"] = seed
     stage2_cfg["workflow_json"] = str(workflow_path.relative_to(ROOT_DIR))
     stage2_cfg_path.write_text(json.dumps(stage2_cfg, ensure_ascii=False, indent=2), encoding="utf-8")
+
+    # Also persist human-readable prompt into prompts/ for easy reuse in gen-pi-h3.sh / future shots
+    prompts_dir = ROOT_DIR / "prompts"
+    prompts_dir.mkdir(parents=True, exist_ok=True)
+    prompt_txt_path = prompts_dir / f"prompt_pih3_{shot_dir.name}.txt"
+    if len(seg_prompts) == 1:
+        prompt_txt_path.write_text(seg_prompts[0].strip() + "\n", encoding="utf-8")
+    else:
+        blocks = [f"[Segment {i}/{len(seg_prompts)}]\n{sp.strip()}" for i, sp in enumerate(seg_prompts, start=1)]
+        prompt_txt_path.write_text("\n\n".join(blocks) + "\n", encoding="utf-8")
 
     shot_cfg["stage2"] = {
         "engine": "pi-h3+fun-controlnet-2.0",

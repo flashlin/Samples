@@ -70,6 +70,8 @@ ACTION_LABELS = {
     "walk_right_to_left": "從右往左走過（walk_right_to_left）",
     "turn_and_face": "原地轉身面向鏡頭（turn_and_face）",
     "idle_talk": "站立自然微動／交談（idle_talk）",
+    "martial_duel_left": "武打對招·左側攻防錯位（martial_duel_left）",
+    "martial_duel_right": "武打對招·右側攻防錯位（martial_duel_right）",
 }
 
 CAMERA_LABELS = {
@@ -420,7 +422,44 @@ def build_character(ccfg, char_idx):
             yaw = math.radians(150.0 * (1.0 - t))
 
         bob = 0.0
-        if is_walking:
+        if action in ("martial_duel_left", "martial_duel_right"):
+            # Two-fighter circling & position-swapping sparring choreography (一來一回錯位交錯、拳腳到肉)
+            side = 0.0 if action == "martial_duel_left" else math.pi
+            arena_cx, arena_cy = 0.0, 4.1
+            # Circle smoothly 2.4 half-turns across the shot so fighters repeatedly swap left/right!
+            orbit_angle = side + t * 2.4 * math.pi + 0.25 * math.sin(t * 6.0 * math.pi)
+            # Distance closes in for crisp clashes and opens slightly for kicks/footwork
+            strike_wave = math.sin(t * 12.0 * math.pi + side)
+            kick_wave = math.sin(t * 6.0 * math.pi + side + 1.2)
+            radius = 0.72 + 0.22 * math.cos(t * 10.0 * math.pi) - 0.14 * max(0.0, strike_wave)
+            x = arena_cx - math.cos(orbit_angle) * radius
+            y = arena_cy + math.sin(orbit_angle) * (radius * 0.55)
+            # Always face directly toward the opponent across arena center (limbs extend along local +Y)
+            to_cx = arena_cx - x
+            to_cy = arena_cy - y
+            yaw = math.atan2(-to_cx, to_cy)
+
+            # Athletic martial arts stance + alternating punches, blocks, and kicks
+            punch_r = max(0.0, strike_wave)
+            punch_l = max(0.0, -strike_wave)
+            kick_r = max(0.0, kick_wave - 0.35) / 0.65
+            bob = -0.06 + abs(math.sin(t * 12.0 * math.pi)) * 0.04
+
+            # Torso/neck slight twist on strike
+            neck_piv.rotation_euler = Euler((0.0, 0.0, (punch_r - punch_l) * math.radians(12.0)), "XYZ")
+
+            # Raised guard + snapping cross punch / high block
+            sh_r.rotation_euler = Euler((math.radians(52.0) + punch_r * math.radians(46.0), 0.0, -punch_r * math.radians(14.0)), "XYZ")
+            el_r.rotation_euler = Euler((math.radians(78.0) - punch_r * math.radians(66.0), 0.0, 0.0), "XYZ")
+            sh_l.rotation_euler = Euler((math.radians(48.0) + punch_l * math.radians(42.0), 0.0, punch_l * math.radians(14.0)), "XYZ")
+            el_l.rotation_euler = Euler((math.radians(82.0) - punch_l * math.radians(58.0), 0.0, 0.0), "XYZ")
+
+            # Agile horse/sparring footwork + alternating high front/roundhouse kick
+            hip_l.rotation_euler = Euler((math.radians(16.0) + punch_l * math.radians(16.0), 0.0, 0.0), "XYZ")
+            kn_l.rotation_euler = Euler((-math.radians(24.0), 0.0, 0.0), "XYZ")
+            hip_r.rotation_euler = Euler((math.radians(-12.0) + kick_r * math.radians(86.0), kick_r * math.radians(18.0), 0.0), "XYZ")
+            kn_r.rotation_euler = Euler((-math.radians(22.0) * (1.0 - kick_r * 0.85), 0.0, 0.0), "XYZ")
+        elif is_walking:
             cycles = max(1.5, dist / 1.15)
             phase = t * cycles * 2.0 * math.pi
             bob = abs(math.sin(phase)) * 0.035
@@ -865,6 +904,10 @@ def _default_path_for_action(action: str, idx: int, total: int) -> Tuple[List[fl
         return [-2.2, 4.6 + idx * 0.6], [2.2, 4.6 + idx * 0.6]
     if action == "walk_right_to_left":
         return [2.2, 4.6 + idx * 0.6], [-2.2, 4.6 + idx * 0.6]
+    if action == "martial_duel_left":
+        return [-0.85, 4.1], [0.85, 4.1]
+    if action == "martial_duel_right":
+        return [0.85, 4.1], [-0.85, 4.1]
     return [x_offset, 4.4], [x_offset, 4.4]
 
 
