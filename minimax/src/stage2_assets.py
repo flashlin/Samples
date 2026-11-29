@@ -1,18 +1,18 @@
 #!/usr/bin/env python3
 """
-Download and verify Stage 2 Wan 2.1 VACE + SeedVR2 weights into `ComfyUI/models/`.
+Download and verify Stage 2 MiniMax pi-H3 + Fun ControlNet Union 2.0 (+ optional SeedVR2 3B)
+weights under `ComfyUI/models/`.
 
 All weights are 100% ungated open models compatible with Apple Silicon (MPS):
-  - Shared:
-      * text_encoders/umt5_xxl_fp16.safetensors
-      * vae/wan_2.1_vae.safetensors
-  - Fast tier (`fast` = 1.3B FP16 + CausVid speed LoRA):
-      * diffusion_models/wan2.1_vace_1.3B_fp16.safetensors
-      * loras/Wan21_CausVid_bidirect2_T2V_1_3B_lora_rank32.safetensors
-  - Quality tier (`quality` = 14B GGUF Q4_K_M + Lightx2v 4-step distilled LoRA):
-      * diffusion_models/Wan2.1_14B_VACE-Q4_K_M.gguf
-      * loras/lightx2v_T2V_14B_cfg_step_distill_v2_lora_rank64_bf16.safetensors
-  - Upscale (`seedvr2` = existing SeedVR2 3B FP16 already used by gen.sh):
+  - Base pi-H3 (shared with gen-pi-h3.sh):
+      * diffusion_models/minimax_h3_fl2va_pruned_int8_convrot.safetensors
+      * loras/pi_h3_4step_dwd_adapter_int8_convrot.safetensors (or 2-step)
+      * text_encoders/qwen3vl_32b_minimax_h3_nvfp4_awq.safetensors
+      * vae/minimax_h3_video_vae_int8_convrot.safetensors
+      * vae/minimax_h3_audio_vae_fp32.safetensors
+  - Fun ControlNet Union 2.0 (pruned int8_convrot, exact adaln_basis=8 match for pi-H3):
+      * model_patches/minimax_h3_fun_controlnet_union_2.0_pruned_int8_convrot.safetensors (~4.53 GB)
+  - Optional SeedVR2 3B Upscaler (shared with gen.sh):
       * SEEDVR2/seedvr2_ema_3b_fp16.safetensors
       * SEEDVR2/ema_vae_fp16.safetensors
 """
@@ -28,7 +28,22 @@ from pathlib import Path
 from typing import Dict, List, Optional, Sequence, Tuple
 
 ROOT_DIR = Path(__file__).resolve().parent.parent
-COMFY_MODELS_DIR = ROOT_DIR / "ComfyUI" / "models"
+COMFY_DIR = ROOT_DIR / "ComfyUI"
+COMFY_MODELS_DIR = COMFY_DIR / "models"
+
+from pi_h3_assets import (
+    PI_H3_AUDIO_VAE_NAME,
+    PI_H3_CLIP_NAME,
+    PI_H3_STEPS,
+    PI_H3_UNET_NAME,
+    PI_H3_VIDEO_VAE_NAME,
+    adapter_name,
+    ensure_pi_h3_assets,
+)
+
+FUN_CONTROLNET_REPO = "Comfy-Org/MiniMax-H3"
+FUN_CONTROLNET_HF_FILENAME = "model_patches/minimax_h3_fun_controlnet_union_2.0_pruned_int8_convrot.safetensors"
+FUN_CONTROLNET_NAME = "minimax_h3_fun_controlnet_union_2.0_pruned_int8_convrot.safetensors"
 
 
 @dataclass(frozen=True)
@@ -50,53 +65,61 @@ class Stage2ModelFile:
 
 
 STAGE2_MODELS: Dict[str, Stage2ModelFile] = {
-    "umt5_xxl_fp16": Stage2ModelFile(
-        key="umt5_xxl_fp16",
-        title="Wan 2.1 Text Encoder (UMT5-XXL FP16 for Mac MPS)",
-        repo_id="Comfy-Org/Wan_2.1_ComfyUI_repackaged",
-        hf_filename="split_files/text_encoders/umt5_xxl_fp16.safetensors",
-        local_relpath="text_encoders/umt5_xxl_fp16.safetensors",
-        approx_size="~11.4 GB",
+    "pih3_unet": Stage2ModelFile(
+        key="pih3_unet",
+        title="MiniMax H3 FL2VA Pruned (INT8 ConvRot)",
+        repo_id="Comfy-Org/MiniMax-H3",
+        hf_filename=f"diffusion_models/{PI_H3_UNET_NAME}",
+        local_relpath=f"diffusion_models/{PI_H3_UNET_NAME}",
+        approx_size="~21.0 GB",
     ),
-    "wan21_vae": Stage2ModelFile(
-        key="wan21_vae",
-        title="Wan 2.1 Video VAE",
-        repo_id="Comfy-Org/Wan_2.1_ComfyUI_repackaged",
-        hf_filename="split_files/vae/wan_2.1_vae.safetensors",
-        local_relpath="vae/wan_2.1_vae.safetensors",
-        approx_size="~508 MB",
+    "pih3_clip": Stage2ModelFile(
+        key="pih3_clip",
+        title="MiniMax H3 Text Encoder (Qwen3-VL 32B NVFP4)",
+        repo_id="Comfy-Org/MiniMax-H3",
+        hf_filename=f"text_encoders/{PI_H3_CLIP_NAME}",
+        local_relpath=f"text_encoders/{PI_H3_CLIP_NAME}",
+        approx_size="~15.7 GB",
     ),
-    "vace_1_3b_fp16": Stage2ModelFile(
-        key="vace_1_3b_fp16",
-        title="Wan 2.1 VACE 1.3B FP16 (Fast Tier)",
-        repo_id="Comfy-Org/Wan_2.1_ComfyUI_repackaged",
-        hf_filename="split_files/diffusion_models/wan2.1_vace_1.3B_fp16.safetensors",
-        local_relpath="diffusion_models/wan2.1_vace_1.3B_fp16.safetensors",
+    "pih3_video_vae": Stage2ModelFile(
+        key="pih3_video_vae",
+        title="MiniMax H3 Video VAE (INT8 ConvRot)",
+        repo_id="Comfy-Org/MiniMax-H3",
+        hf_filename=f"vae/{PI_H3_VIDEO_VAE_NAME}",
+        local_relpath=f"vae/{PI_H3_VIDEO_VAE_NAME}",
         approx_size="~2.8 GB",
     ),
-    "causvid_1_3b_lora": Stage2ModelFile(
-        key="causvid_1_3b_lora",
-        title="Wan 2.1 CausVid 1.3B Speed LoRA (6-8 steps)",
-        repo_id="Kijai/WanVideo_comfy",
-        hf_filename="Wan21_CausVid_bidirect2_T2V_1_3B_lora_rank32.safetensors",
-        local_relpath="loras/Wan21_CausVid_bidirect2_T2V_1_3B_lora_rank32.safetensors",
-        approx_size="~320 MB",
+    "pih3_audio_vae": Stage2ModelFile(
+        key="pih3_audio_vae",
+        title="MiniMax H3 Audio VAE (FP32)",
+        repo_id="Comfy-Org/MiniMax-H3",
+        hf_filename=f"vae/{PI_H3_AUDIO_VAE_NAME}",
+        local_relpath=f"vae/{PI_H3_AUDIO_VAE_NAME}",
+        approx_size="~605 MB",
     ),
-    "vace_14b_q4km": Stage2ModelFile(
-        key="vace_14b_q4km",
-        title="Wan 2.1 VACE 14B GGUF Q4_K_M (Quality Tier)",
-        repo_id="QuantStack/Wan2.1_14B_VACE-GGUF",
-        hf_filename="Wan2.1_14B_VACE-Q4_K_M.gguf",
-        local_relpath="diffusion_models/Wan2.1_14B_VACE-Q4_K_M.gguf",
-        approx_size="~10.6 GB",
+    "pih3_adapter_4step": Stage2ModelFile(
+        key="pih3_adapter_4step",
+        title="pi-H3 4-Step DWD Adapter (INT8 ConvRot)",
+        repo_id="Lakonik/pi-H3",
+        hf_filename=adapter_name(4),
+        local_relpath=f"loras/{adapter_name(4)}",
+        approx_size="~2.2 GB",
     ),
-    "lightx2v_14b_lora": Stage2ModelFile(
-        key="lightx2v_14b_lora",
-        title="Wan 2.1 Lightx2v 14B 4-Step Distilled LoRA",
-        repo_id="Kijai/WanVideo_comfy",
-        hf_filename="Lightx2v/lightx2v_T2V_14B_cfg_step_distill_v2_lora_rank64_bf16.safetensors",
-        local_relpath="loras/lightx2v_T2V_14B_cfg_step_distill_v2_lora_rank64_bf16.safetensors",
-        approx_size="~738 MB",
+    "pih3_adapter_2step": Stage2ModelFile(
+        key="pih3_adapter_2step",
+        title="pi-H3 2-Step DWD Adapter (INT8 ConvRot)",
+        repo_id="Lakonik/pi-H3",
+        hf_filename=adapter_name(2),
+        local_relpath=f"loras/{adapter_name(2)}",
+        approx_size="~2.2 GB",
+    ),
+    "h3_fun_controlnet": Stage2ModelFile(
+        key="h3_fun_controlnet",
+        title="MiniMax H3 Fun ControlNet Union 2.0 (Pruned INT8 ConvRot)",
+        repo_id=FUN_CONTROLNET_REPO,
+        hf_filename=FUN_CONTROLNET_HF_FILENAME,
+        local_relpath=f"model_patches/{FUN_CONTROLNET_NAME}",
+        approx_size="~4.53 GB",
     ),
     "seedvr2_dit": Stage2ModelFile(
         key="seedvr2_dit",
@@ -116,22 +139,21 @@ STAGE2_MODELS: Dict[str, Stage2ModelFile] = {
     ),
 }
 
-TIER_MODEL_KEYS: Dict[str, Tuple[str, ...]] = {
-    "fast": ("umt5_xxl_fp16", "wan21_vae", "vace_1_3b_fp16", "causvid_1_3b_lora"),
-    "quality": ("umt5_xxl_fp16", "wan21_vae", "vace_14b_q4km", "lightx2v_14b_lora"),
-}
 
-
-def required_keys_for_tier(
-    tier: str = "fast",
-    use_speed_lora: bool = True,
+def required_keys_for_stage2(
+    steps: int = 4,
     upscale_with_seedvr2: bool = False,
 ) -> List[str]:
-    if tier not in TIER_MODEL_KEYS:
-        raise ValueError(f"Unknown Stage 2 tier '{tier}'; expected 'fast' or 'quality'")
-    keys = list(TIER_MODEL_KEYS[tier])
-    if not use_speed_lora:
-        keys = [k for k in keys if not k.endswith("_lora")]
+    if steps not in PI_H3_STEPS:
+        raise ValueError(f"pi-H3 supports steps in {PI_H3_STEPS}, got {steps}")
+    keys = [
+        "pih3_unet",
+        "pih3_clip",
+        "pih3_video_vae",
+        "pih3_audio_vae",
+        f"pih3_adapter_{steps}step",
+        "h3_fun_controlnet",
+    ]
     if upscale_with_seedvr2:
         keys.extend(["seedvr2_dit", "seedvr2_vae"])
     return keys
@@ -143,13 +165,12 @@ def is_model_ready(spec: Stage2ModelFile) -> bool:
 
 
 def check_stage2_models(
-    tier: str = "fast",
-    use_speed_lora: bool = True,
+    steps: int = 4,
     upscale_with_seedvr2: bool = False,
 ) -> Tuple[List[Stage2ModelFile], List[Stage2ModelFile]]:
     ready: List[Stage2ModelFile] = []
     missing: List[Stage2ModelFile] = []
-    for k in required_keys_for_tier(tier, use_speed_lora=use_speed_lora, upscale_with_seedvr2=upscale_with_seedvr2):
+    for k in required_keys_for_stage2(steps=steps, upscale_with_seedvr2=upscale_with_seedvr2):
         spec = STAGE2_MODELS[k]
         if is_model_ready(spec):
             ready.append(spec)
@@ -179,7 +200,6 @@ def download_stage2_model(spec: Stage2ModelFile, token: Optional[str] = None) ->
             token=hf_token,
         )
     )
-    # Materialize into ComfyUI/models/... so ComfyUI folder_paths discovers it reliably
     if target.exists() or target.is_symlink():
         target.unlink()
     try:
@@ -191,43 +211,41 @@ def download_stage2_model(spec: Stage2ModelFile, token: Optional[str] = None) ->
 
 
 def ensure_stage2_models(
-    tier: str = "fast",
-    use_speed_lora: bool = True,
+    steps: int = 4,
     upscale_with_seedvr2: bool = False,
     token: Optional[str] = None,
 ) -> List[Path]:
+    # Ensure pi-H3 base weights via existing helper first
+    ensure_pi_h3_assets(COMFY_DIR, [steps])
     paths: List[Path] = []
-    for k in required_keys_for_tier(tier, use_speed_lora=use_speed_lora, upscale_with_seedvr2=upscale_with_seedvr2):
+    for k in required_keys_for_stage2(steps=steps, upscale_with_seedvr2=upscale_with_seedvr2):
         spec = STAGE2_MODELS[k]
         paths.append(download_stage2_model(spec, token=token))
     return paths
 
 
-def print_status(tier: str = "fast", upscale: bool = False) -> None:
-    print("\n=== Stage 2 Wan 2.1 VACE 模型狀態 ===")
-    keys = required_keys_for_tier(tier, use_speed_lora=True, upscale_with_seedvr2=upscale)
-    for k in keys:
+def print_status(steps: int = 4, upscale: bool = False) -> None:
+    print(f"\n=== Stage 2 MiniMax pi-H3 ({steps}-step) + Fun ControlNet Union 2.0 模型狀態 ===")
+    for k in required_keys_for_stage2(steps=steps, upscale_with_seedvr2=upscale):
         spec = STAGE2_MODELS[k]
-        ok = is_model_ready(spec)
-        mark = "✅ READY" if ok else "⬜ MISSING"
-        print(f"  {mark:10s} | {spec.key:18s} | {spec.approx_size:10s} | {spec.local_path}")
+        mark = "✅ READY" if is_model_ready(spec) else "⬜ MISSING"
+        print(f"  {mark:10s} | {spec.key:20s} | {spec.approx_size:10s} | {spec.local_path}")
 
 
 def main(argv: Optional[Sequence[str]] = None) -> int:
-    parser = argparse.ArgumentParser(description="Check or download Stage 2 Wan 2.1 VACE weights.")
-    parser.add_argument("--tier", choices=["fast", "quality", "all"], default="fast")
+    parser = argparse.ArgumentParser(
+        description="Check or download Stage 2 MiniMax pi-H3 + Fun ControlNet Union 2.0 weights."
+    )
+    parser.add_argument("--steps", type=int, choices=list(PI_H3_STEPS), default=4)
     parser.add_argument("--upscale", action="store_true", help="Include SeedVR2 3B upscaler models")
     parser.add_argument("--check-only", action="store_true")
     args = parser.parse_args(argv)
 
-    tiers = ["fast", "quality"] if args.tier == "all" else [args.tier]
     if args.check_only:
-        for t in tiers:
-            print_status(t, upscale=args.upscale)
+        print_status(steps=args.steps, upscale=args.upscale)
         return 0
 
-    for t in tiers:
-        ensure_stage2_models(tier=t, use_speed_lora=True, upscale_with_seedvr2=args.upscale)
+    ensure_stage2_models(steps=args.steps, upscale_with_seedvr2=args.upscale)
     return 0
 
 

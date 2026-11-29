@@ -1,156 +1,162 @@
 #!/usr/bin/env python3
 """
-Build ComfyUI API workflows for Stage 2 Wan 2.1 VACE photorealistic video rendering
-(+ optional SeedVR2 3B upscaling) and prepare multi-reference collages & blended control guides.
+Build ComfyUI API workflows for Stage 2:
+  MiniMax pi-H3 (4-step / 2-step FL2VA + DWD stereo audio)
+  + MiniMax H3 Fun ControlNet Union 2.0 (Depth / Pose / Depth+Pose from Blender Stage 1)
+  + optional SeedVR2 3B 1080p cinema upscaling.
 """
 
 from __future__ import annotations
 
-import math
 from pathlib import Path
-from typing import Dict, List, Optional, Sequence, Tuple
+from typing import Dict, List, Optional, Tuple
 
 import imageio.v3 as iio
 import numpy as np
-from PIL import Image, ImageOps
+from PIL import Image
 
-from stage2_assets import STAGE2_MODELS
-from workflow_builder import nearest_4n_plus_1
-
-DEFAULT_NEGATIVE_PROMPT = (
-    "white clay, 3d render, untextured, mannequin, plastic doll, lowres, blurry, "
-    "bad anatomy, extra limbs, distorted face, flickering, watermark, text, cartoon, cgi"
+from pi_h3_assets import (
+    PI_H3_AUDIO_VAE_NAME,
+    PI_H3_CLIP_NAME,
+    PI_H3_STEPS,
+    PI_H3_UNET_NAME,
+    PI_H3_VIDEO_VAE_NAME,
+    adapter_name,
 )
+from pi_h3_workflow import MAX_RAW_T_BY_STEPS
+from stage2_assets import FUN_CONTROLNET_NAME, STAGE2_MODELS
+from workflow_builder import CANVAS_MULTIPLE, api_node, nearest_4n_plus_1
+
+H3_FPS = 24
 
 
-def align_wan_size(width: int, height: int) -> Tuple[int, int]:
-    """Align video resolution to multiples of 16 for Wan 2.1 VACE."""
-    w = max(256, (int(width) // 16) * 16)
-    h = max(256, (int(height) // 16) * 16)
+def align_h3_size(width: int, height: int) -> Tuple[int, int]:
+    """Align video resolution to multiples of 32 for MiniMax H3."""
+    w = max(256, (int(width) // CANVAS_MULTIPLE) * CANVAS_MULTIPLE)
+    h = max(256, (int(height) // CANVAS_MULTIPLE) * CANVAS_MULTIPLE)
     return w, h
 
 
-def align_wan_frames(num_frames: int) -> int:
-    """Wan 2.1 VACE expects 4n + 1 frames (e.g., 17, 33, 49, 65, 81)."""
-    n = max(5, int(num_frames))
-    k = max(1, round((n - 1) / 4))
-    return 4 * k + 1
+def align_h3_frames(num_frames: int) -> int:
+    """Snap frame count to MiniMax H3's native 17k + 5 grid (22, 39, 56, 73, 90, 107, 124, ...)."""
+    n = max(22, int(num_frames))
+    k = max(1, round((n - 5) / 17))
+    return 17 * k + 5
 
 
-def compose_reference_collage(
-    ref_items: Sequence[Tuple[str, Path]],
-    out_path: Path,
-    width: int = 832,
-    height: int = 480,
-) -> Optional[Path]:
+def split_h3_segments(total_seconds: float, max_seg_seconds: float = 5.2, fps: int = H3_FPS) -> List[int]:
     """
-    Pack 1..N reference photos (scene + characters + props) into a single clean
-    reference image for WanVaceToVideo (which consumes `reference_image[:1]`).
-    - 1 image: letterbox-fitted cleanly onto neutral gray canvas.
-    - 2+ images: scene on the left half (or top slot) and character/prop panels neatly tiled.
+    Split a desired total duration (seconds) into 1..N seamless MiniMax H3 segments,
+    each snapped to the native `17k + 5` frame grid (e.g., 20s -> 4 x 124 frames = 20.7s).
     """
-    valid: List[Tuple[str, Path]] = []
-    seen: set[Path] = set()
-    for label, p in ref_items:
-        rp = Path(p).resolve()
-        if rp.is_file() and rp not in seen:
-            seen.add(rp)
-            valid.append((label, rp))
-
-    if not valid:
-        return None
-
-    w, h = align_wan_size(width, height)
-    out_path = Path(out_path)
-    out_path.parent.mkdir(parents=True, exist_ok=True)
-    canvas = Image.new("RGB", (w, h), (128, 128, 128))
-    pad = 8
-
-    def _paste_fitted(img_path: Path, box: Tuple[int, int, int, int]) -> None:
-        x0, y0, x1, y1 = box
-        bw, bh = max(16, x1 - x0), max(16, y1 - y0)
-        img = ImageOps.exif_transpose(Image.open(img_path)).convert("RGB")
-        fitted = ImageOps.contain(img, (bw, bh), method=Image.Resampling.LANCZOS)
-        ox = x0 + (bw - fitted.width) // 2
-        oy = y0 + (bh - fitted.height) // 2
-        canvas.paste(fitted, (ox, oy))
-
-    n = len(valid)
-    if n == 1:
-        _paste_fitted(valid[0][1], (pad, pad, w - pad, h - pad))
-    elif n == 2:
-        mid_x = w // 2
-        _paste_fitted(valid[0][1], (pad, pad, mid_x - pad // 2, h - pad))
-        _paste_fitted(valid[1][1], (mid_x + pad // 2, pad, w - pad, h - pad))
-    else:
-        # First reference (typically scene) gets the left 50% showcase panel;
-        # remaining references (characters + props) tile cleanly on the right 50%.
-        left_w = int(w * 0.50)
-        _paste_fitted(valid[0][1], (pad, pad, left_w - pad // 2, h - pad))
-
-        rest = valid[1:]
-        cols = 1 if len(rest) <= 2 else 2
-        rows = math.ceil(len(rest) / cols)
-        rx0 = left_w + pad // 2
-        rw = w - rx0 - pad
-        rh = h - 2 * pad
-        cell_w = rw // cols
-        cell_h = rh // rows
-
-        for idx, (_lbl, rp) in enumerate(rest):
-            r = idx // cols
-            c = idx % cols
-            bx0 = rx0 + c * cell_w + (pad // 2 if c > 0 else 0)
-            by0 = pad + r * cell_h + (pad // 2 if r > 0 else 0)
-            bx1 = rx0 + (c + 1) * cell_w - (pad // 2 if c + 1 < cols else 0)
-            by1 = pad + (r + 1) * cell_h - (pad // 2 if r + 1 < rows else 0)
-            _paste_fitted(rp, (bx0, by0, bx1, by1))
-
-    canvas.save(out_path)
-    return out_path
+    secs = max(1.0, float(total_seconds))
+    n_segs = max(1, int(np.ceil(secs / max_seg_seconds)))
+    per_seg_frames = align_h3_frames(int(round((secs / n_segs) * fps)))
+    return [per_seg_frames] * n_segs
 
 
-def blend_control_videos(
-    depth_mp4: Path,
-    pose_mp4: Path,
+def slice_control_video_segments(
+    control_mp4: Path,
+    seg_frame_counts: List[int],
+    out_dir: Path,
+    *,
+    fps: int = H3_FPS,
+) -> List[Path]:
+    """
+    Resample a full control video cleanly to `sum(seg_frame_counts)` frames and slice it
+    into sequential per-segment MP4 files so multi-segment continuation follows Stage 1 smoothly.
+    """
+    raw = iio.imread(str(control_mp4))
+    total_target = sum(int(c) for c in seg_frame_counts)
+    full = _resample_frames(raw, total_target)
+    if full.ndim == 3:
+        full = np.repeat(full[:, :, :, None], 3, axis=3)
+
+    out_dir = Path(out_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    seg_paths: List[Path] = []
+    cursor = 0
+    for idx, count in enumerate(seg_frame_counts, start=1):
+        chunk = full[cursor : cursor + count]
+        cursor += count
+        p = out_dir / f"{control_mp4.stem}_seg{idx:02d}.mp4"
+        iio.imwrite(str(p), chunk.astype(np.uint8), fps=int(fps), codec="libx264", macro_block_size=1)
+        seg_paths.append(p)
+    return seg_paths
+
+
+def _resample_frames(frames: np.ndarray, target_count: int) -> np.ndarray:
+    """Uniformly time-resample a video array (T, H, W, C) to `target_count` frames."""
+    src_n = len(frames)
+    if src_n == target_count:
+        return frames
+    if src_n == 1:
+        return np.repeat(frames, target_count, axis=0)
+    indices = np.linspace(0, src_n - 1, target_count).round().astype(np.int64)
+    return frames[indices]
+
+
+def prepare_control_video(
+    depth_mp4: Optional[Path],
+    pose_mp4: Optional[Path],
+    control_mode: str,
     out_mp4: Path,
-    fps: int = 16,
+    *,
+    target_frames: int,
+    fps: int = H3_FPS,
     pose_weight: float = 0.78,
 ) -> Path:
     """
-    Combine Stage 1 depth.mp4 (architecture + camera geometry) and pose.mp4
-    (OpenPose character skeletons) into a single high-contrast VACE control video.
-    Non-black pose limbs overlay cleanly over the grayscale depth map.
+    Prepare a 24 fps, 17k+5-frame control guide video for MiniMax H3 Fun ControlNet Union 2.0.
+      - `depth`:      Inverted Mist Z-Depth (white=near, black=far) — best for architecture & camera push-in.
+      - `pose`:       OpenPose colored skeletons on black background — best for human pose & walk paths.
+      - `depth+pose`: High-contrast blend overlaying colored OpenPose limbs onto grayscale depth.
+    Automatically time-resamples Stage 1 frames to `target_frames` so the full camera/character
+    trajectory spans 0% -> 100% smoothly with zero frozen tail frames.
     """
-    depth_frames = iio.imread(str(depth_mp4))
-    pose_frames = iio.imread(str(pose_mp4))
-    count = min(len(depth_frames), len(pose_frames))
-    if count <= 0:
-        raise RuntimeError(f"Empty control video frames: depth={len(depth_frames)}, pose={len(pose_frames)}")
+    has_depth = depth_mp4 is not None and depth_mp4.is_file()
+    has_pose = pose_mp4 is not None and pose_mp4.is_file()
+    if not has_depth and not has_pose:
+        raise FileNotFoundError("Missing Stage 1 control videos (depth.mp4 / pose.mp4)")
 
-    blended: List[np.ndarray] = []
-    for i in range(count):
-        d = depth_frames[i].astype(np.float32)
-        p = pose_frames[i].astype(np.float32)
-        if d.ndim == 2:
-            d = np.repeat(d[:, :, None], 3, axis=2)
-        if p.ndim == 2:
-            p = np.repeat(p[:, :, None], 3, axis=2)
-        if p.shape[:2] != d.shape[:2]:
-            p_img = Image.fromarray(p.astype(np.uint8)).resize((d.shape[1], d.shape[0]), Image.Resampling.BILINEAR)
-            p = np.asarray(p_img, dtype=np.float32)
+    gen_frames = align_h3_frames(target_frames)
 
-        # Mask where pose skeleton is drawn (non-black pixels)
-        pose_mask = (p.max(axis=2, keepdims=True) > 18.0).astype(np.float32)
-        alpha = pose_mask * float(pose_weight)
-        frame = np.clip(d * (1.0 - alpha) + p * alpha, 0, 255).astype(np.uint8)
-        blended.append(frame)
+    if control_mode == "pose" and has_pose:
+        arr = _resample_frames(iio.imread(str(pose_mp4)), gen_frames)
+    elif control_mode == "depth" and has_depth:
+        arr = _resample_frames(iio.imread(str(depth_mp4)), gen_frames)
+    elif control_mode == "depth+pose" and has_depth and has_pose:
+        d_raw = _resample_frames(iio.imread(str(depth_mp4)), gen_frames)
+        p_raw = _resample_frames(iio.imread(str(pose_mp4)), gen_frames)
+        blended: List[np.ndarray] = []
+        for i in range(gen_frames):
+            d = d_raw[i].astype(np.float32)
+            p = p_raw[i].astype(np.float32)
+            if d.ndim == 2:
+                d = np.repeat(d[:, :, None], 3, axis=2)
+            if p.ndim == 2:
+                p = np.repeat(p[:, :, None], 3, axis=2)
+            if p.shape[:2] != d.shape[:2]:
+                p = np.asarray(
+                    Image.fromarray(p.astype(np.uint8)).resize((d.shape[1], d.shape[0]), Image.Resampling.BILINEAR),
+                    dtype=np.float32,
+                )
+            pose_mask = (p.max(axis=2, keepdims=True) > 18.0).astype(np.float32)
+            alpha = pose_mask * float(pose_weight)
+            blended.append(np.clip(d * (1.0 - alpha) + p * alpha, 0, 255).astype(np.uint8))
+        arr = np.stack(blended, axis=0)
+    else:
+        fallback = depth_mp4 if has_depth else pose_mp4
+        arr = _resample_frames(iio.imread(str(fallback)), gen_frames)
+
+    if arr.ndim == 3:
+        arr = np.repeat(arr[:, :, :, None], 3, axis=3)
 
     out_mp4 = Path(out_mp4)
     out_mp4.parent.mkdir(parents=True, exist_ok=True)
     iio.imwrite(
         str(out_mp4),
-        np.stack(blended, axis=0),
+        arr.astype(np.uint8),
         fps=int(fps),
         codec="libx264",
         macro_block_size=1,
@@ -158,295 +164,258 @@ def blend_control_videos(
     return out_mp4
 
 
-def build_vace_workflow(
+def build_pih3_control_workflow(
     prompt: str,
     control_video_name: str,
     *,
-    negative_prompt: str = DEFAULT_NEGATIVE_PROMPT,
-    reference_image_name: Optional[str] = None,
-    tier: str = "fast",
-    width: int = 832,
-    height: int = 480,
-    length_frames: int = 81,
-    fps: int = 16,
-    steps: Optional[int] = None,
-    cfg: Optional[float] = None,
-    strength: float = 0.90,
+    width: int = 672,
+    height: int = 384,
+    length_frames: int = 73,
+    steps: int = 4,
     seed: int = 42,
-    use_speed_lora: bool = True,
+    control_strength: float = 0.80,
+    control_start_percent: float = 0.0,
+    control_end_percent: float = 0.90,
+    first_frame_image: Optional[str] = None,
     upscale_with_seedvr2: bool = False,
     target_short_edge: int = 1080,
     target_max_edge: int = 1920,
     seedvr2_device: str = "mps",
-    filename_prefix: str = "stage2/vace_render",
+    filename_prefix: str = "stage2/pih3_control",
 ) -> Dict[str, dict]:
     """
-    Build a schema-verified ComfyUI API workflow for Wan 2.1 VACE (+ optional SeedVR2 3B).
-
-    Tiers:
-      - `fast`:    Wan 2.1 VACE 1.3B FP16 + CausVid 1.3B LoRA (default 8 steps, cfg 1.0, shift 8.0)
-      - `quality`: Wan 2.1 VACE 14B GGUF Q4_K_M + Lightx2v 14B 4-step LoRA (default 6 steps, cfg 1.0, shift 5.0)
+    Build a schema-verified ComfyUI API workflow for Route 1:
+      MiniMax pi-H3 (FL2VA pruned INT8 ConvRot + 4-step/2-step DWD adapter)
+      + MiniMax H3 Fun ControlNet Union 2.0 (pruned INT8 ConvRot)
+      + optional First-Frame anchor + optional SeedVR2 3B 1080p Upscaler
+      + Native 24fps Stereo Audio output.
     """
-    if tier not in ("fast", "quality"):
-        raise ValueError(f"Unsupported tier '{tier}'; expected 'fast' or 'quality'")
+    if steps not in PI_H3_STEPS:
+        raise ValueError(f"Unsupported pi-H3 steps={steps}; expected one of {PI_H3_STEPS}")
 
-    gen_w, gen_h = align_wan_size(width, height)
-    gen_len = align_wan_frames(length_frames)
+    gen_w, gen_h = align_h3_size(width, height)
+    gen_len = align_h3_frames(length_frames)
 
-    if use_speed_lora:
-        eff_steps = int(steps if steps is not None else (8 if tier == "fast" else 6))
-        eff_cfg = float(cfg if cfg is not None else 1.0)
-        shift = 8.0 if tier == "fast" else 5.0
-    else:
-        eff_steps = int(steps if steps is not None else 20)
-        eff_cfg = float(cfg if cfg is not None else 5.0)
-        shift = 8.0
-
-    workflow: Dict[str, dict] = {}
-
-    # 1. Diffusion model loader (1.3B FP16 via UNETLoader or 14B Q4_K_M via UnetLoaderGGUF)
-    if tier == "fast":
-        workflow["1"] = {
-            "class_type": "UNETLoader",
-            "inputs": {
-                "unet_name": STAGE2_MODELS["vace_1_3b_fp16"].comfy_filename,
-                "weight_dtype": "default",
-            },
-            "_meta": {"title": "Wan 2.1 VACE 1.3B FP16 (Fast)"},
-        }
-        lora_key = "causvid_1_3b_lora"
-        lora_strength = 0.85
-    else:
-        workflow["1"] = {
-            "class_type": "UnetLoaderGGUF",
-            "inputs": {
-                "unet_name": STAGE2_MODELS["vace_14b_q4km"].comfy_filename,
-            },
-            "_meta": {"title": "Wan 2.1 VACE 14B Q4_K_M GGUF (Quality)"},
-        }
-        lora_key = "lightx2v_14b_lora"
-        lora_strength = 1.0
-
-    model_src = ["1", 0]
-
-    # 2. Optional speed-distilled LoRA (cuts inference 3-5x on Mac M4 Max!)
-    if use_speed_lora:
-        workflow["2"] = {
-            "class_type": "LoraLoaderModelOnly",
-            "inputs": {
-                "model": model_src,
-                "lora_name": STAGE2_MODELS[lora_key].comfy_filename,
-                "strength_model": lora_strength,
-            },
-            "_meta": {"title": f"Speed LoRA ({STAGE2_MODELS[lora_key].comfy_filename})"},
-        }
-        model_src = ["2", 0]
-
-    # 3. Flow-matching schedule shift for Wan 2.1
-    workflow["3"] = {
-        "class_type": "ModelSamplingSD3",
-        "inputs": {
-            "model": model_src,
-            "shift": float(shift),
-        },
-        "_meta": {"title": f"ModelSamplingSD3 (shift={shift})"},
+    workflow: Dict[str, dict] = {
+        # Base pi-H3 model chain (matching pi_h3_workflow.py)
+        "1": api_node(
+            "UNETLoader",
+            "MiniMax H3 FL2VA Pruned (INT8 ConvRot)",
+            unet_name=PI_H3_UNET_NAME,
+            weight_dtype="default",
+        ),
+        "2": api_node(
+            "Load LakonLab Adapter",
+            f"pi-H3 {steps}-step DWD Adapter",
+            model=["1", 0],
+            adapter_name=adapter_name(steps),
+            adapter_strength=1.0,
+        ),
+        "3": api_node(
+            "MiniMaxH3SigmaShift",
+            "Sigma Shift 12 / 3",
+            model=["2", 0],
+            shift_video=12.0,
+            shift_audio=3.0,
+        ),
+        "4": api_node(
+            "BlockSparseAttention",
+            "Sparse Attention (Mac MPS dense fallback)",
+            model=["3", 0],
+            selection="sol-attn",
+            **{"selection.tau": 1.0},
+            start_percent=0.0,
+            end_percent=1.0,
+            dense_blocks="0, 1",
+            min_tokens=12288,
+            extra_tokens=0,
+            sink_conditioning="exact_kv_and_rows",
+            verbose=False,
+        ),
+        # Fun ControlNet Union 2.0 ModelPatch
+        "5": api_node(
+            "ModelPatchLoader",
+            "MiniMax H3 Fun ControlNet Union 2.0",
+            name=FUN_CONTROLNET_NAME,
+        ),
+        # Shared Qwen3-VL Text Encoder + Video/Audio VAEs
+        "6": api_node(
+            "CLIPLoader",
+            "Qwen3-VL 32B Text Encoder (MiniMax H3)",
+            clip_name=PI_H3_CLIP_NAME,
+            type="minimax",
+            device="default",
+        ),
+        "7": api_node(
+            "VAELoader",
+            "MiniMax H3 Video VAE (INT8 ConvRot)",
+            vae_name=PI_H3_VIDEO_VAE_NAME,
+        ),
+        "8": api_node(
+            "VAELoader",
+            "MiniMax H3 Audio VAE (FP32)",
+            vae_name=PI_H3_AUDIO_VAE_NAME,
+        ),
+        # Load Stage 1 control video (depth / pose / depth+pose)
+        "9": api_node(
+            "LoadVideo",
+            f"Load Stage 1 Control Video ({control_video_name})",
+            file=control_video_name,
+        ),
+        "10": api_node(
+            "GetVideoComponents",
+            "Extract Control Frames",
+            video=["9", 0],
+        ),
+        # Patch pi-H3 with Fun ControlNet Union 2.0
+        "11": api_node(
+            "MiniMaxH3FunControlNetApply",
+            f"Apply H3 Fun ControlNet (str={control_strength:.2f})",
+            model=["4", 0],
+            model_patch=["5", 0],
+            vae=["7", 0],
+            strength=float(control_strength),
+            start_percent=float(control_start_percent),
+            end_percent=float(control_end_percent),
+            control_video=["10", 0],
+        ),
     }
 
-    # 4. Shared UMT5-XXL FP16 Text Encoder + Wan 2.1 VAE
-    workflow["4"] = {
-        "class_type": "CLIPLoader",
-        "inputs": {
-            "clip_name": STAGE2_MODELS["umt5_xxl_fp16"].comfy_filename,
-            "type": "wan",
-            "device": "default",
-        },
-        "_meta": {"title": "UMT5-XXL Text Encoder (FP16)"},
-    }
-    workflow["5"] = {
-        "class_type": "VAELoader",
-        "inputs": {
-            "vae_name": STAGE2_MODELS["wan21_vae"].comfy_filename,
-        },
-        "_meta": {"title": "Wan 2.1 Video VAE"},
-    }
-
-    # 6 & 7. Positive / Negative Prompts
-    workflow["6"] = {
-        "class_type": "CLIPTextEncode",
-        "inputs": {
-            "clip": ["4", 0],
-            "text": prompt,
-        },
-        "_meta": {"title": "Positive Scene & Character Detail Prompt"},
-    }
-    workflow["7"] = {
-        "class_type": "CLIPTextEncode",
-        "inputs": {
-            "clip": ["4", 0],
-            "text": negative_prompt,
-        },
-        "_meta": {"title": "Negative Prompt"},
-    }
-
-    # 8 & 9. Load Stage 1 control guide video (depth.mp4 / pose.mp4 / control_blend.mp4)
-    workflow["8"] = {
-        "class_type": "LoadVideo",
-        "inputs": {
-            "file": control_video_name,
-        },
-        "_meta": {"title": f"Load Stage 1 Control Video ({control_video_name})"},
-    }
-    workflow["9"] = {
-        "class_type": "GetVideoComponents",
-        "inputs": {
-            "video": ["8", 0],
-        },
-        "_meta": {"title": "Extract Control Video Frames"},
-    }
-
-    # 11. WanVaceToVideo conditioning & latent
-    vace_inputs: Dict[str, object] = {
-        "positive": ["6", 0],
-        "negative": ["7", 0],
-        "vae": ["5", 0],
+    # Conditioning (Prompt + optional first_frame anchor)
+    cond_inputs: Dict[str, object] = {
+        "clip": ["6", 0],
+        "vae": ["7", 0],
+        "prompt": prompt,
         "width": gen_w,
         "height": gen_h,
         "length": gen_len,
-        "batch_size": 1,
-        "strength": float(strength),
-        "control_video": ["9", 0],
     }
+    if first_frame_image:
+        workflow["21"] = api_node(
+            "LoadImage",
+            f"Load Optional First Frame ({first_frame_image})",
+            image=first_frame_image,
+        )
+        workflow["22"] = api_node(
+            "ImageScale",
+            "Scale First Frame to Canvas",
+            image=["21", 0],
+            upscale_method="lanczos",
+            width=gen_w,
+            height=gen_h,
+            crop="center",
+        )
+        cond_inputs["first_frame"] = ["22", 0]
 
-    if reference_image_name:
-        workflow["10"] = {
-            "class_type": "LoadImage",
-            "inputs": {
-                "image": reference_image_name,
-            },
-            "_meta": {"title": f"Load Scene & Character Reference Collage ({reference_image_name})"},
-        }
-        vace_inputs["reference_image"] = ["10", 0]
+    workflow["12"] = api_node(
+        "MiniMaxH3ImageToVideo",
+        "MiniMax H3 FL2VA Conditioning & Latent",
+        **cond_inputs,
+    )
 
-    workflow["11"] = {
-        "class_type": "WanVaceToVideo",
-        "inputs": vace_inputs,
-        "_meta": {"title": "Wan 2.1 VACE Conditioning & Control"},
-    }
+    # pi-Flow 4-step / 2-step Sampling
+    workflow["13"] = api_node("KSamplerSelect", "Sampler (euler)", sampler_name="euler")
+    workflow["14"] = api_node(
+        "pi-Flow Scheduler",
+        f"pi-Flow Scheduler ({steps} steps)",
+        model=["11", 0],
+        steps=int(steps),
+        min_raw_t=0.0,
+        max_raw_t=float(MAX_RAW_T_BY_STEPS[steps]),
+        final_step_size_scale=0.6,
+    )
+    workflow["15"] = api_node(
+        "BasicGuider",
+        "Basic Guider (CFG=1.0)",
+        model=["11", 0],
+        conditioning=["12", 0],
+    )
+    workflow["16"] = api_node("RandomNoise", "Noise Seed", noise_seed=int(seed))
+    workflow["17"] = api_node(
+        "SamplerCustomAdvanced",
+        "pi-H3 + ControlNet Sampling",
+        noise=["16", 0],
+        guider=["15", 0],
+        sampler=["13", 0],
+        sigmas=["14", 0],
+        latent_image=["12", 1],
+    )
 
-    # 12. KSampler
-    workflow["12"] = {
-        "class_type": "KSampler",
-        "inputs": {
-            "model": ["3", 0],
-            "seed": int(seed),
-            "steps": eff_steps,
-            "cfg": eff_cfg,
-            "sampler_name": "euler",
-            "scheduler": "simple",
-            "positive": ["11", 0],
-            "negative": ["11", 1],
-            "latent_image": ["11", 2],
-            "denoise": 1.0,
-        },
-        "_meta": {"title": f"KSampler ({eff_steps} steps, cfg={eff_cfg})"},
-    }
+    # Decode Video (DWD Decode) + Native Stereo Audio
+    workflow["18"] = api_node("DWD Decode", "DWD Decode Video", samples=["17", 0])
+    workflow["19"] = api_node(
+        "VAEDecodeAudio",
+        "Decode Stereo Audio",
+        samples=["17", 0],
+        vae=["8", 0],
+    )
 
-    # 13. Trim prepended reference latent frame
-    workflow["13"] = {
-        "class_type": "TrimVideoLatent",
-        "inputs": {
-            "samples": ["12", 0],
-            "trim_amount": ["11", 3],
-        },
-        "_meta": {"title": "Trim Reference Frame from Latent"},
-    }
+    video_images_src = ["18", 0]
 
-    # 14. VAE Decode
-    workflow["14"] = {
-        "class_type": "VAEDecode",
-        "inputs": {
-            "samples": ["13", 0],
-            "vae": ["5", 0],
-        },
-        "_meta": {"title": "Decode Photorealistic Frames"},
-    }
-
-    video_images_src = ["14", 0]
-
-    # Optional 30-32. SeedVR2 3B Video Upscaler (1080p / 2K cinema finish)
+    # Optional SeedVR2 3B 1080p Upscaler
     if upscale_with_seedvr2:
         batch_4n1 = nearest_4n_plus_1(min(21, gen_len))
-        workflow["30"] = {
-            "class_type": "SeedVR2LoadDiTModel",
-            "inputs": {
-                "model": STAGE2_MODELS["seedvr2_dit"].comfy_filename,
-                "device": seedvr2_device,
-                "blocks_to_swap": 0,
-                "swap_io_components": False,
-                "offload_device": "none",
-                "cache_model": False,
-                "attention_mode": "sdpa",
-            },
-            "_meta": {"title": "SeedVR2 Load 3B DiT Model"},
-        }
-        workflow["31"] = {
-            "class_type": "SeedVR2LoadVAEModel",
-            "inputs": {
-                "model": STAGE2_MODELS["seedvr2_vae"].comfy_filename,
-                "device": seedvr2_device,
-                "encode_tiled": True,
-                "encode_tile_size": 1024,
-                "encode_tile_overlap": 128,
-                "decode_tiled": True,
-                "decode_tile_size": 1024,
-                "decode_tile_overlap": 128,
-                "tile_debug": "false",
-                "offload_device": "none",
-                "cache_model": False,
-            },
-            "_meta": {"title": "SeedVR2 Load VAE Model"},
-        }
-        workflow["32"] = {
-            "class_type": "SeedVR2VideoUpscaler",
-            "inputs": {
-                "image": ["14", 0],
-                "dit": ["30", 0],
-                "vae": ["31", 0],
-                "seed": int(seed),
-                "resolution": int(target_short_edge),
-                "max_resolution": int(target_max_edge),
-                "batch_size": batch_4n1,
-                "uniform_batch_size": True,
-                "temporal_overlap": 2,
-                "prepend_frames": 0,
-                "color_correction": "lab",
-                "input_noise_scale": 0.0,
-                "latent_noise_scale": 0.0,
-                "offload_device": "none",
-                "enable_debug": False,
-            },
-            "_meta": {"title": f"SeedVR2 Upscale ({target_short_edge}p)"},
-        }
+        workflow["30"] = api_node(
+            "SeedVR2LoadDiTModel",
+            "SeedVR2 Load 3B DiT Model",
+            model=STAGE2_MODELS["seedvr2_dit"].comfy_filename,
+            device=seedvr2_device,
+            blocks_to_swap=0,
+            swap_io_components=False,
+            offload_device="none",
+            cache_model=False,
+            attention_mode="sdpa",
+        )
+        workflow["31"] = api_node(
+            "SeedVR2LoadVAEModel",
+            "SeedVR2 Load VAE Model",
+            model=STAGE2_MODELS["seedvr2_vae"].comfy_filename,
+            device=seedvr2_device,
+            encode_tiled=True,
+            encode_tile_size=1024,
+            encode_tile_overlap=128,
+            decode_tiled=True,
+            decode_tile_size=1024,
+            decode_tile_overlap=128,
+            tile_debug="false",
+            offload_device="none",
+            cache_model=False,
+        )
+        workflow["32"] = api_node(
+            "SeedVR2VideoUpscaler",
+            f"SeedVR2 Upscale ({target_short_edge}p)",
+            image=["18", 0],
+            dit=["30", 0],
+            vae=["31", 0],
+            seed=int(seed),
+            resolution=int(target_short_edge),
+            max_resolution=int(target_max_edge),
+            batch_size=batch_4n1,
+            uniform_batch_size=True,
+            temporal_overlap=2,
+            prepend_frames=0,
+            color_correction="lab",
+            input_noise_scale=0.0,
+            latent_noise_scale=0.0,
+            offload_device="none",
+            enable_debug=False,
+        )
         video_images_src = ["32", 0]
 
-    # 15 & 16. CreateVideo + SaveVideo (.mp4)
-    workflow["15"] = {
-        "class_type": "CreateVideo",
-        "inputs": {
-            "images": video_images_src,
-            "fps": float(fps),
-        },
-        "_meta": {"title": f"Assemble MP4 ({fps} fps)"},
-    }
-    workflow["16"] = {
-        "class_type": "SaveVideo",
-        "inputs": {
-            "video": ["15", 0],
-            "filename_prefix": filename_prefix,
-            "format": "mp4",
-            "codec": "auto",
-        },
-        "_meta": {"title": "Save Final Photorealistic MP4"},
-    }
+    workflow["20"] = api_node(
+        "CreateVideo",
+        "Combine Photorealistic Video + Stereo Audio (24 fps)",
+        images=video_images_src,
+        audio=["19", 0],
+        fps=float(H3_FPS),
+    )
+    workflow["25"] = api_node(
+        "SaveVideo",
+        "Save Final MP4",
+        video=["20", 0],
+        filename_prefix=filename_prefix,
+        format="mp4",
+        codec="auto",
+    )
 
     return workflow

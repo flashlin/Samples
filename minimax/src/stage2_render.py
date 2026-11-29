@@ -1,25 +1,27 @@
 #!/usr/bin/env python3
 """
-Stage 2 Interactive Photorealistic Video Renderer (`stage2-render.sh`):
-Same interactive flow as `stage1-shoot.sh`, asking the user for finer detail refinements:
-  1. Pick a shot from `shots/` (built by `stage1-shoot.sh`) — automatically links reusable
-     scene, character, and prop assets (`ref.png` + descriptions) and Stage 1 guides.
-  2. Refine **Scene fine details**: lighting/time of day, weather/atmosphere, surface materials,
-     and optional scene reference photo override.
-  3. Refine **each Character's fine details**: face/expression, hair/outfit textures, interaction,
-     and optional per-character reference photo override.
-  4. Choose **Cinematography & Lens** look, **Control Mode** (`depth+pose` / `depth` / `pose`),
-     **Model Tier** (`fast` Wan 2.1 VACE 1.3B FP16 vs `quality` Wan 2.1 VACE 14B Q4_K_M),
-     and optional **SeedVR2 3B 1080p Upscale**.
-  5. Execute via existing local ComfyUI server (`WanVaceToVideo` + optional `SeedVR2VideoUpscaler`),
-     save final `.mp4` under `shots/<shot>/stage2/`, and automatically open it on macOS.
+Stage 2 Interactive Photorealistic Video Renderer (`stage2-render.sh`) — Route 1:
+  MiniMax pi-H3 (4-step / 2-step FL2VA + Native Stereo Audio)
+  + MiniMax H3 Fun ControlNet Union 2.0 (Depth / Pose / Depth+Pose from Blender Stage 1)
+  + Optional SeedVR2 3B 1080p Upscaling.
+
+Interactive flow mirrors `stage1-shoot.sh` with finer detail controls:
+  1. Pick a shot from `shots/` (built by `stage1-shoot.sh`), auto-loading its reusable
+     scene, character trajectories/actions, props, camera movement, and Stage 1 control guides.
+  2. Refine **Scene fine details**: lighting/weather/time-of-day, architectural textures,
+     and ambient soundscape / dialogue audio cues for pi-H3's native stereo audio.
+  3. Refine **each Character's fine details**: face, hair, outfit fabrics, expression, interaction.
+  4. Choose **Cinematography & Lens** look, **Control Mode** (`depth` / `pose` / `depth+pose`),
+     **Control Strength**, **Duration/Resolution** (native 24fps 17k+5 grid), **pi-H3 steps** (4 or 2),
+     optional **First Frame** anchor image, and optional **SeedVR2 3B 1080p** upscale.
+  5. Execute via existing local ComfyUI server, save final `.mp4` (with stereo audio) under
+     `shots/<shot>/stage2/`, and auto-open it on macOS.
 """
 
 from __future__ import annotations
 
 import argparse
 import json
-import os
 import random
 import shutil
 import subprocess
@@ -34,40 +36,74 @@ SRC_DIR = ROOT_DIR / "src"
 if str(SRC_DIR) not in sys.path:
     sys.path.insert(0, str(SRC_DIR))
 
-from run_pipeline import COMFY_DIR, execute_workflow_with_progress, start_comfy_server_via_cli
+from pi_h3_assets import PI_H3_STEPS
+from run_pipeline import (
+    COMFY_DIR,
+    concatenate_segments,
+    execute_workflow_with_progress,
+    extract_last_frame,
+    start_comfy_server_via_cli,
+)
 from stage2_assets import check_stage2_models, ensure_stage2_models, print_status
 from stage2_workflow import (
-    DEFAULT_NEGATIVE_PROMPT,
-    align_wan_frames,
-    align_wan_size,
-    blend_control_videos,
-    build_vace_workflow,
-    compose_reference_collage,
+    H3_FPS,
+    align_h3_frames,
+    align_h3_size,
+    build_pih3_control_workflow,
+    prepare_control_video,
+    slice_control_video_segments,
+    split_h3_segments,
 )
-from studio_assets import (
-    ASSETS_DIR,
-    SHOTS_DIR,
-    list_shots,
-    load_shot_config,
-    save_shot_config,
-)
+from studio_assets import SHOTS_DIR, list_shots, load_shot_config, save_shot_config
 
 LIGHTING_PRESETS: List[Tuple[str, str]] = [
-    ("natural_daylight", "natural cinematic daylight, soft bounced shadows, realistic atmospheric perspective"),
-    ("golden_hour", "warm golden hour late afternoon sunlight, long soft shadows, subtle rim light, natural film bloom"),
-    ("overcast_moody", "cinematic overcast natural lighting, soft diffused sky light, crisp realistic reflections"),
-    ("neon_night_rain", "atmospheric night scene after light rain, glowing neon and streetlamp reflections on wet pavement"),
-    ("indoor_warm", "warm practical indoor lighting, soft window key light, subtle depth haze"),
+    ("golden_hour", "warm golden hour late afternoon sunlight, long natural shadows, soft atmospheric rim light"),
+    ("natural_daylight", "natural cinematic daylight, realistic sky bounce, crisp real-world color rendition"),
+    ("overcast_moody", "cinematic overcast natural light, soft diffused shadows, realistic reflections"),
+    ("neon_night_rain", "atmospheric night scene after light rain, glowing streetlamps and neon reflections on wet ground"),
+    ("indoor_warm", "warm practical indoor lighting, natural window key light, cinematic depth contrast"),
 ]
 
 LENS_PRESETS: List[Tuple[str, str]] = [
-    ("35mm_cinema", "shot on 35mm cinema lens, photorealistic live-action footage, natural film grain, shallow depth of field"),
-    ("50mm_natural", "shot on 50mm prime lens, authentic documentary realism, crisp focus, natural skin tones"),
-    ("85mm_portrait", "shot on 85mm telephoto cinema lens, creamy bokeh background, detailed facial features"),
-    ("24mm_wide", "shot on 24mm wide-angle cinema lens, immersive architectural perspective, crisp detail throughout"),
+    ("35mm_cinema", "shot on 35mm cinema lens, authentic live-action film footage, natural skin texture, shallow depth of field"),
+    ("50mm_natural", "shot on 50mm prime lens, photorealistic documentary look, natural motion blur and crisp focus"),
+    ("85mm_portrait", "shot on 85mm telephoto cinema lens, creamy bokeh background, rich facial micro-details"),
+    ("24mm_wide", "shot on 24mm wide-angle cinema lens, immersive architectural perspective and realistic depth"),
 ]
 
-CONTROL_MODES = ("depth+pose", "depth", "pose")
+SIZE_PRESETS: List[Tuple[str, str]] = [
+    ("672x384", "快速寫實 (pi-H3 原生預設，最流暢)"),
+    ("832x480", "標準電影寬銀幕 (細節更清晰)"),
+    ("1024x576", "高解析 16:9 (需較長推論時間)"),
+]
+
+DURATION_PRESETS: List[Tuple[str, str]] = [
+    ("5.2", "約 5.2 秒 (單段 124 frames @ 24fps，標準電影鏡頭)"),
+    ("10", "約 10 秒 (2 段無縫接續 @ 24fps)"),
+    ("20", "約 20 秒 (4 段無縫接續 @ 24fps，長鏡頭)"),
+    ("3.0", "約 3.0 秒 (單段 73 frames @ 24fps，快速驗證)"),
+]
+
+CONTROL_MODES = ("depth", "pose", "depth+pose")
+
+CAMERA_DESCRIPTIONS: Dict[str, str] = {
+    "dolly_in": "smooth steady dolly-in push toward the subjects",
+    "dolly_out": "smooth slow dolly-out pull back revealing the full scene",
+    "follow_walk": "smooth handheld gimbal tracking shot following the walking subject",
+    "orbit_left": "smooth slow cinematic arc orbiting to the left around the scene",
+    "orbit_right": "smooth slow cinematic arc orbiting to the right around the scene",
+    "truck_right": "smooth lateral tracking shot gliding across the scene to the right",
+    "static_cinematic": "locked-off cinema tripod shot with subtle natural breathing",
+}
+
+ACTION_DESCRIPTIONS: Dict[str, str] = {
+    "walk_toward_camera": "walking naturally forward toward the camera with relaxed stride",
+    "walk_forward": "walking naturally away into the scene",
+    "walk_left_to_right": "walking smoothly from left to right across the foreground",
+    "walk_right_to_left": "walking smoothly from right to left across the foreground",
+    "turn_and_face": "pausing, turning smoothly to face the camera with natural posture",
+    "idle_talk": "standing naturally with subtle conversational gestures and head movement",
+}
 
 
 def _prompt_text(label: str, default: str = "") -> str:
@@ -94,7 +130,7 @@ def _prompt_choice(label: str, options: Sequence[Tuple[str, str]], default_idx: 
     print(f"\n{label}")
     for i, (key, desc) in enumerate(options, start=1):
         mark = " (預設)" if (i - 1) == default_idx else ""
-        print(f"  {i}. {key:18s} — {desc}{mark}")
+        print(f"  {i}. {key:16s} — {desc}{mark}")
     try:
         raw = input(f"👉 請選擇 [1-{len(options)}，Enter={default_idx + 1}]: ").strip()
     except EOFError:
@@ -119,10 +155,10 @@ def _pick_image_optional(prompt_label: str) -> Optional[Path]:
     ) if images_dir.is_dir() else []
 
     if not candidates:
-        raw = _prompt_text(f"{prompt_label} (輸入圖片路徑，Enter 維持原參考圖)", default="")
+        raw = _prompt_text(f"{prompt_label} (輸入圖片路徑，Enter 跳過)", default="")
         return Path(raw).expanduser().resolve() if raw else None
 
-    print(f"\n🖼️  {prompt_label} (直接按 Enter 維持原參考圖):")
+    print(f"\n🖼️  {prompt_label} (直接按 Enter 跳過):")
     for i, p in enumerate(candidates, start=1):
         print(f"  {i}. {p.name}")
     raw = _prompt_text(f"輸入編號 [1-{len(candidates)}] 或檔案路徑 (Enter 跳過)", default="")
@@ -133,9 +169,7 @@ def _pick_image_optional(prompt_label: str) -> Optional[Path]:
         if 0 <= idx < len(candidates):
             return candidates[idx].resolve()
     p = Path(raw).expanduser()
-    if p.is_file():
-        return p.resolve()
-    return None
+    return p.resolve() if p.is_file() else None
 
 
 def _pick_shot_interactive() -> Path:
@@ -155,7 +189,7 @@ def _pick_shot_interactive() -> Path:
             status = "ready" if has_d else "no-stage1"
             lines.append(f"{sdir.name}\tscene={sc} | chars={n_ch} | cam={cam} | {status}")
         proc = subprocess.run(
-            ["fzf", "--height=45%", "--reverse", "--border", "--prompt=選擇要細化渲染的 Stage 1 分鏡 > "],
+            ["fzf", "--height=45%", "--reverse", "--border", "--prompt=選擇要以 pi-H3 渲染的 Stage 1 分鏡 > "],
             input="\n".join(lines),
             text=True,
             stdout=subprocess.PIPE,
@@ -177,21 +211,13 @@ def _pick_shot_interactive() -> Path:
         if 0 <= idx < len(shots):
             return shots[idx]
     candidate = SHOTS_DIR / raw
-    if candidate.is_dir():
-        return candidate
-    return shots[0]
+    return candidate if candidate.is_dir() else shots[0]
 
 
-def _resolve_asset_ref(rel_or_abs: str) -> Optional[Path]:
-    if not rel_or_abs:
-        return None
-    p = Path(rel_or_abs)
-    if p.is_file():
-        return p.resolve()
-    p2 = ROOT_DIR / rel_or_abs
-    if p2.is_file():
-        return p2.resolve()
-    return None
+def _parse_size(size_str: str) -> Tuple[int, int]:
+    cleaned = size_str.lower().replace("*", "x").replace("×", "x").strip()
+    w, h = cleaned.split("x")
+    return align_h3_size(int(w), int(h))
 
 
 def compose_stage2_prompt(
@@ -202,44 +228,57 @@ def compose_stage2_prompt(
     prop_names: Sequence[str],
     camera_preset: str,
     lens_desc: str,
+    audio_desc: str = "",
+    user_extra_prompt: str = "",
 ) -> str:
-    """Assemble a rich, cohesive photorealistic cinema prompt from Stage 1 + Stage 2 user details."""
+    """
+    Combine Stage 1's structured scene/character/pose/blocking metadata with Stage 2's
+    fine photorealistic details & audio cues into a cohesive live-action prompt for pi-H3.
+    """
     parts: List[str] = [
-        "Photorealistic live-action cinema footage, ultra-detailed natural textures, physically accurate lighting."
+        "Photorealistic live-action cinema footage, real people in a real-world location, natural lighting and textures."
     ]
 
     scene_bits = [b.strip() for b in (scene_base_desc, scene_detail, lighting_desc) if b and b.strip()]
     if scene_bits:
-        parts.append("Scene & Environment: " + ", ".join(scene_bits) + ".")
+        parts.append("Setting: " + ", ".join(scene_bits) + ".")
 
     if character_details:
         char_clauses = []
         for idx, ch in enumerate(character_details, start=1):
             base = ch.get("base_desc", "").strip()
             detail = ch.get("fine_detail", "").strip()
-            action = ch.get("action", "").replace("_", " ").strip()
+            action_key = ch.get("action", "").strip()
+            action_desc = ACTION_DESCRIPTIONS.get(action_key, action_key.replace("_", " "))
             desc_parts = [x for x in (base, detail) if x]
-            action_txt = f" ({action})" if action else ""
+            clause = f"Person {idx}"
             if desc_parts:
-                char_clauses.append(f"Character {idx}{action_txt}: {', '.join(desc_parts)}")
-        if char_clauses:
-            parts.append("Subjects: " + "; ".join(char_clauses) + ".")
+                clause += f" ({', '.join(desc_parts)})"
+            if action_desc:
+                clause += f" is {action_desc}"
+            char_clauses.append(clause)
+        parts.append("Subjects & Blocking: " + "; ".join(char_clauses) + ".")
 
     if prop_names:
-        parts.append("Props in scene: " + ", ".join(prop_names) + ".")
+        parts.append("Props in environment: " + ", ".join(prop_names) + ".")
 
-    cam_clean = (camera_preset or "cinematic").replace("_", " ")
-    parts.append(f"Camera & Look: smooth {cam_clean} camera motion, {lens_desc}.")
+    cam_desc = CAMERA_DESCRIPTIONS.get(camera_preset, camera_preset.replace("_", " "))
+    parts.append(f"Camera: {cam_desc}, {lens_desc}.")
+
+    if user_extra_prompt and user_extra_prompt.strip():
+        parts.append(user_extra_prompt.strip().rstrip(".") + ".")
+
+    if audio_desc and audio_desc.strip():
+        parts.append(f"Audio: {audio_desc.strip().rstrip('.')}.")
+
     return " ".join(parts)
 
 
 def stage_into_comfy_input(src_path: Path, prefix: str) -> str:
-    """Copy a media file into ComfyUI/input/ with a clean unique filename and return its basename."""
     input_dir = COMFY_DIR / "input"
     input_dir.mkdir(parents=True, exist_ok=True)
     safe_name = f"{prefix}_{src_path.name}"
-    dst = input_dir / safe_name
-    shutil.copy2(src_path, dst)
+    shutil.copy2(src_path, input_dir / safe_name)
     return safe_name
 
 
@@ -251,8 +290,8 @@ def run_stage2_render(
     open_output: bool = True,
 ) -> Dict[str, Path]:
     """
-    Prepare control guide & reference collage, build ComfyUI Wan 2.1 VACE workflow,
-    optionally run SeedVR2 3B upscaling, and save final `.mp4` under `shots/<shot>/stage2/`.
+    Prepare 24fps 17k+5 control video from Stage 1 depth/pose, build pi-H3 + Fun ControlNet
+    Union 2.0 workflow (+ optional SeedVR2 3B 1080p), execute via ComfyUI, and save `.mp4`.
     """
     shot_cfg = load_shot_config(shot_dir)
     stage1_dir = shot_dir / "stage1"
@@ -266,91 +305,87 @@ def run_stage2_render(
             f"找不到 Stage 1 導軌影片 ({depth_mp4} 或 {pose_mp4})，請先執行 ./stage1-shoot.sh --shot {shot_dir.name}"
         )
 
-    width, height = align_wan_size(int(shot_cfg.get("width", 832)), int(shot_cfg.get("height", 480)))
-    num_frames = align_wan_frames(int(shot_cfg.get("num_frames", 81)))
-    fps = int(shot_cfg.get("fps", 16))
-
-    control_mode = str(stage2_cfg.get("control_mode", "depth+pose"))
-    if control_mode == "depth+pose" and depth_mp4.is_file() and pose_mp4.is_file():
-        control_video_path = blend_control_videos(
-            depth_mp4, pose_mp4, stage2_dir / "control_blend.mp4", fps=fps
-        )
-    elif control_mode == "pose" and pose_mp4.is_file():
-        control_video_path = pose_mp4
+    width, height = align_h3_size(int(stage2_cfg.get("width", 672)), int(stage2_cfg.get("height", 384)))
+    raw_seg_frames = stage2_cfg.get("segment_frames")
+    if isinstance(raw_seg_frames, list) and raw_seg_frames:
+        seg_frame_counts = [align_h3_frames(int(f)) for f in raw_seg_frames]
+    elif stage2_cfg.get("seconds"):
+        seg_frame_counts = split_h3_segments(float(stage2_cfg["seconds"]))
     else:
-        control_video_path = depth_mp4 if depth_mp4.is_file() else pose_mp4
+        seg_frame_counts = [align_h3_frames(int(stage2_cfg.get("num_frames", 73)))]
 
-    # Collect multi-reference images (scene + characters + props) into a single clean collage
-    ref_items: List[Tuple[str, Path]] = []
-    scene_ref = _resolve_asset_ref(str(stage2_cfg.get("scene_ref_override") or shot_cfg.get("scene", {}).get("ref_image", "")))
-    if scene_ref:
-        ref_items.append(("scene", scene_ref))
-
-    for ch in stage2_cfg.get("characters", []):
-        cref = _resolve_asset_ref(str(ch.get("ref_override") or ch.get("ref_image", "")))
-        if cref:
-            ref_items.append((ch.get("name", "char"), cref))
-
-    for prop in shot_cfg.get("props", []):
-        pref = _resolve_asset_ref(str(prop.get("ref_image", "")))
-        if pref:
-            ref_items.append((prop.get("name", "prop"), pref))
-
-    collage_path = compose_reference_collage(
-        ref_items, stage2_dir / "reference_collage.png", width=width, height=height
-    )
-
-    tier = str(stage2_cfg.get("tier", "fast"))
-    use_speed_lora = bool(stage2_cfg.get("use_speed_lora", True))
-    upscale = bool(stage2_cfg.get("upscale_1080p", False))
+    total_frames = sum(seg_frame_counts)
+    steps = int(stage2_cfg.get("steps", 4))
     seed = int(stage2_cfg.get("seed", random.randint(1, 2**31 - 1)))
-    strength = float(stage2_cfg.get("control_strength", 0.90))
+    control_mode = str(stage2_cfg.get("control_mode", "depth"))
+    control_strength = float(stage2_cfg.get("control_strength", 0.80))
+    control_end_percent = float(stage2_cfg.get("control_end_percent", 0.90))
+    upscale = bool(stage2_cfg.get("upscale_1080p", False))
     prompt = str(stage2_cfg["prompt"])
-    negative_prompt = str(stage2_cfg.get("negative_prompt", DEFAULT_NEGATIVE_PROMPT))
 
-    # Stage inputs into ComfyUI/input/
-    run_tag = f"s2_{shot_dir.name}_{int(time.time())}"
-    comfy_control_name = stage_into_comfy_input(control_video_path, run_tag)
-    comfy_ref_name = stage_into_comfy_input(collage_path, run_tag) if collage_path else None
+    # Prepare full control guide video & slice seamlessly per segment
+    full_control_path = prepare_control_video(
+        depth_mp4 if depth_mp4.is_file() else None,
+        pose_mp4 if pose_mp4.is_file() else None,
+        control_mode,
+        stage2_dir / f"h3_control_{control_mode.replace('+', '_')}_{total_frames}f.mp4",
+        target_frames=total_frames,
+        fps=H3_FPS,
+    )
+    if len(seg_frame_counts) > 1:
+        seg_control_paths = slice_control_video_segments(
+            full_control_path, seg_frame_counts, stage2_dir / "segments", fps=H3_FPS
+        )
+    else:
+        seg_control_paths = [full_control_path]
 
-    workflow = build_vace_workflow(
+    run_tag = f"s2h3_{shot_dir.name}_{int(time.time())}"
+    first_frame_override = str(stage2_cfg.get("first_frame_image") or "").strip()
+    initial_first_frame = None
+    if first_frame_override and Path(first_frame_override).is_file():
+        initial_first_frame = stage_into_comfy_input(Path(first_frame_override), run_tag)
+
+    # Save segment 1 workflow JSON for inspection / dry-run
+    seg1_ctrl_comfy = stage_into_comfy_input(seg_control_paths[0], f"{run_tag}_s01")
+    seg1_workflow = build_pih3_control_workflow(
         prompt=prompt,
-        negative_prompt=negative_prompt,
-        control_video_name=comfy_control_name,
-        reference_image_name=comfy_ref_name,
-        tier=tier,
+        control_video_name=seg1_ctrl_comfy,
         width=width,
         height=height,
-        length_frames=num_frames,
-        fps=fps,
-        steps=stage2_cfg.get("steps"),
-        cfg=stage2_cfg.get("cfg"),
-        strength=strength,
+        length_frames=seg_frame_counts[0],
+        steps=steps,
         seed=seed,
-        use_speed_lora=use_speed_lora,
+        control_strength=control_strength,
+        control_end_percent=control_end_percent,
+        first_frame_image=initial_first_frame,
         upscale_with_seedvr2=upscale,
         target_short_edge=1080,
         target_max_edge=1920,
-        filename_prefix=f"stage2/{shot_dir.name}_{tier}",
+        filename_prefix=f"stage2/{shot_dir.name}_pih3_seg01",
     )
 
-    workflow_path = stage2_dir / "workflow_vace.json"
-    workflow_path.write_text(json.dumps(workflow, ensure_ascii=False, indent=2), encoding="utf-8")
+    workflow_path = stage2_dir / "workflow_pih3_control.json"
+    workflow_path.write_text(json.dumps(seg1_workflow, ensure_ascii=False, indent=2), encoding="utf-8")
 
-    # Save Stage 2 config & link back into shot.json
     stage2_cfg_path = stage2_dir / "stage2_config.json"
+    stage2_cfg["engine"] = "pi-h3+fun-controlnet-2.0"
     stage2_cfg["generated_at"] = datetime.now().isoformat(timespec="seconds")
     stage2_cfg["width"] = width
     stage2_cfg["height"] = height
-    stage2_cfg["num_frames"] = num_frames
-    stage2_cfg["fps"] = fps
+    stage2_cfg["num_frames"] = total_frames
+    stage2_cfg["segment_frames"] = seg_frame_counts
+    stage2_cfg["fps"] = H3_FPS
+    stage2_cfg["steps"] = steps
     stage2_cfg["seed"] = seed
     stage2_cfg["workflow_json"] = str(workflow_path.relative_to(ROOT_DIR))
     stage2_cfg_path.write_text(json.dumps(stage2_cfg, ensure_ascii=False, indent=2), encoding="utf-8")
 
     shot_cfg["stage2"] = {
-        "tier": tier,
+        "engine": "pi-h3+fun-controlnet-2.0",
         "control_mode": control_mode,
+        "steps": steps,
+        "segments": len(seg_frame_counts),
+        "total_frames": total_frames,
         "upscale_1080p": upscale,
         "config_path": str(stage2_cfg_path.relative_to(ROOT_DIR)),
     }
@@ -359,27 +394,59 @@ def run_stage2_render(
     results: Dict[str, Path] = {
         "workflow": workflow_path,
         "config": stage2_cfg_path,
-        "control_video": control_video_path,
+        "control_video": full_control_path,
     }
-    if collage_path:
-        results["reference_collage"] = collage_path
 
     if dry_run:
-        print(f"🧪 [Dry Run] Stage 2 工作流與參考拼圖已產生（未啟動 ComfyUI）:")
+        print(
+            f"🧪 [Dry Run] Stage 2 pi-H3 + Fun ControlNet 2.0 工作流已產生 "
+            f"({len(seg_frame_counts)} 段 / 共 {total_frames} frames ≈ {total_frames / H3_FPS:.1f}s):"
+        )
         print(f"   • Workflow JSON : {workflow_path}")
-        print(f"   • Control Guide : {control_video_path}")
-        if collage_path:
-            print(f"   • Ref Collage   : {collage_path}")
+        print(f"   • Control Guide : {full_control_path}")
         return results
 
-    # Ensure required Wan 2.1 VACE (+ optional SeedVR2) weights are downloaded
-    ensure_stage2_models(tier=tier, use_speed_lora=use_speed_lora, upscale_with_seedvr2=upscale)
+    ensure_stage2_models(steps=steps, upscale_with_seedvr2=upscale)
 
-    # Start ComfyUI server (or reuse already running one) & run workflow with live tqdm progress
     proc = start_comfy_server_via_cli()
+    rendered_segments: List[Path] = []
+    next_first_frame = initial_first_frame
+    total_segs = len(seg_frame_counts)
     try:
-        print(f"\n🎬 [Stage 2] 開始 AI 寫實重繪 ({tier} tier | {width}x{height} | {num_frames} frames | control={control_mode})...")
-        comfy_out_mp4 = execute_workflow_with_progress(workflow, segment_idx=1, total_segments=1)
+        for seg_idx, (seg_len, seg_ctrl_path) in enumerate(zip(seg_frame_counts, seg_control_paths), start=1):
+            comfy_ctrl = seg1_ctrl_comfy if seg_idx == 1 else stage_into_comfy_input(seg_ctrl_path, f"{run_tag}_s{seg_idx:02d}")
+            wf = (
+                seg1_workflow
+                if seg_idx == 1
+                else build_pih3_control_workflow(
+                    prompt=prompt,
+                    control_video_name=comfy_ctrl,
+                    width=width,
+                    height=height,
+                    length_frames=seg_len,
+                    steps=steps,
+                    seed=seed + seg_idx - 1,
+                    control_strength=control_strength,
+                    control_end_percent=control_end_percent,
+                    first_frame_image=next_first_frame,
+                    upscale_with_seedvr2=upscale,
+                    target_short_edge=1080,
+                    target_max_edge=1920,
+                    filename_prefix=f"stage2/{shot_dir.name}_pih3_seg{seg_idx:02d}",
+                )
+            )
+            print(
+                f"\n🎬 [Stage 2 · pi-H3 + ControlNet] 段落 [{seg_idx}/{total_segs}] "
+                f"({width}x{height} | {seg_len} frames ≈ {seg_len / H3_FPS:.1f}s @ 24fps | "
+                f"{steps} steps | control={control_mode}@{control_strength:.2f} | first_frame={next_first_frame or 'none'})..."
+            )
+            seg_out = execute_workflow_with_progress(wf, segment_idx=seg_idx, total_segments=total_segs)
+            rendered_segments.append(seg_out)
+
+            if seg_idx < total_segs:
+                cont_name = f"{run_tag}_cont_after_seg{seg_idx:02d}.png"
+                extract_last_frame(seg_out, COMFY_DIR / "input" / cont_name)
+                next_first_frame = cont_name
     finally:
         if proc is not None:
             try:
@@ -389,20 +456,24 @@ def run_stage2_render(
 
     suffix = "_1080p" if upscale else ""
     ts = datetime.now().strftime("%Y%m%d_%H%M%S")
-    final_mp4 = stage2_dir / f"final_{tier}{suffix}_{ts}.mp4"
-    shutil.copy2(comfy_out_mp4, final_mp4)
-    # Also keep a convenient latest symlink/copy
+    dur_tag = f"{int(round(total_frames / H3_FPS))}s"
+    final_mp4 = stage2_dir / f"final_pih3_{dur_tag}{suffix}_{ts}.mp4"
+    if len(rendered_segments) == 1:
+        shutil.copy2(rendered_segments[0], final_mp4)
+    else:
+        concatenate_segments(rendered_segments, final_mp4)
+
     latest_mp4 = stage2_dir / "latest.mp4"
-    shutil.copy2(comfy_out_mp4, latest_mp4)
+    shutil.copy2(final_mp4, latest_mp4)
 
     results["mp4"] = final_mp4
     results["latest_mp4"] = latest_mp4
 
     print("\n========================================================")
-    print("🎉 Stage 2 AI 寫實成片完成！")
+    print(f"🎉 Stage 2 pi-H3 寫實成片完成（{total_frames / H3_FPS:.1f} 秒 · 含原生立體聲音訊）！")
     print(f"   • 最終成片 : {final_mp4}")
     print(f"   • 最新連結 : {latest_mp4}")
-    print(f"   • 參考拼圖 : {collage_path}")
+    print(f"   • 導軌影片 : {full_control_path}")
     print("========================================================")
 
     if open_output and sys.platform == "darwin" and final_mp4.is_file():
@@ -416,7 +487,7 @@ def run_stage2_render(
 
 def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(
-        description="Stage 2 Interactive AI Photorealistic Video Renderer (Wan 2.1 VACE + optional SeedVR2)."
+        description="Stage 2 Interactive AI Photorealistic Renderer (MiniMax pi-H3 + Fun ControlNet Union 2.0 + SeedVR2)."
     )
     parser.add_argument("--shot", default=None, help="Shot name under shots/ (built by stage1-shoot.sh)")
     parser.add_argument("--scene-detail", default=None, help="Fine scene detail prompt (materials, weather, atmosphere)")
@@ -438,18 +509,21 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
         default=[],
         help="Fine appearance detail for each character (repeatable in character order)",
     )
-    parser.add_argument("--control-mode", choices=list(CONTROL_MODES), default=None, help="Control guide video mode")
-    parser.add_argument("--strength", type=float, default=None, help="VACE control strength (default: 0.90)")
-    parser.add_argument("--tier", choices=["fast", "quality"], default=None, help="fast=1.3B FP16, quality=14B Q4_K_M")
-    parser.add_argument("--steps", type=int, default=None, help="Override sampling steps")
-    parser.add_argument("--cfg", type=float, default=None, help="Override CFG scale")
+    parser.add_argument("--prompt", default="", help="Optional extra director prompt added to Stage 1+2 description")
+    parser.add_argument("--audio", default="", help="Ambient sound / dialogue description for pi-H3 stereo audio")
+    parser.add_argument("--first-frame", default=None, help="Optional first-frame image path to anchor shot start")
+    parser.add_argument("--control-mode", choices=list(CONTROL_MODES), default=None, help="Control guide mode")
+    parser.add_argument("--strength", type=float, default=None, help="ControlNet strength (default: 0.80)")
+    parser.add_argument("--end-percent", type=float, default=0.90, help="ControlNet release percent (default: 0.90)")
+    parser.add_argument("--size", default=None, help="Output resolution WxH (multiple of 32, default: 672x384)")
+    parser.add_argument("--seconds", type=float, default=None, help="Target total duration in seconds (auto-splits >5.2s into seamless segments)")
+    parser.add_argument("--frames", type=int, default=None, help="Single-segment frame count at 24fps (snapped to 17k+5, default: 73)")
+    parser.add_argument("--steps", type=int, choices=list(PI_H3_STEPS), default=4, help="pi-H3 steps (default: 4)")
     parser.add_argument("--seed", type=int, default=None, help="Random seed")
-    parser.add_argument("--no-speed-lora", action="store_true", help="Disable CausVid/Lightx2v speed LoRA")
     parser.add_argument("--upscale-1080p", action="store_true", help="Enable SeedVR2 3B 1080p cinema upscaling")
-    parser.add_argument("--negative-prompt", default=DEFAULT_NEGATIVE_PROMPT)
     parser.add_argument("--check-models", action="store_true", help="Check Stage 2 model readiness and exit")
-    parser.add_argument("--download-models", action="store_true", help="Download Stage 2 models for chosen tier and exit")
-    parser.add_argument("--dry-run", action="store_true", help="Build workflow & collage without starting ComfyUI")
+    parser.add_argument("--download-models", action="store_true", help="Download Stage 2 models and exit")
+    parser.add_argument("--dry-run", action="store_true", help="Build workflow & control guide without starting ComfyUI")
     parser.add_argument("--no-open", action="store_true", help="Do not auto-open final MP4")
     return parser.parse_args(argv)
 
@@ -458,20 +532,18 @@ def run_cli(argv: Optional[Sequence[str]] = None) -> int:
     args = parse_args(argv)
 
     if args.check_models:
-        t = args.tier or "fast"
-        print_status(t, upscale=args.upscale_1080p)
+        print_status(steps=args.steps, upscale=args.upscale_1080p)
         return 0
 
     if args.download_models:
-        t = args.tier or "fast"
-        ensure_stage2_models(tier=t, use_speed_lora=not args.no_speed_lora, upscale_with_seedvr2=args.upscale_1080p)
+        ensure_stage2_models(steps=args.steps, upscale_with_seedvr2=args.upscale_1080p)
         return 0
 
-    interactive = args.shot is None and args.scene_detail is None and args.tier is None
+    interactive = args.shot is None and args.scene_detail is None and args.size is None
 
     print("\n========================================================")
-    print("✨ Stage 2 — AI 寫實細化與成片引擎 (stage2-render)")
-    print("   沿用 Stage 1 景深/骨架導軌與可重用參考圖 → Wan 2.1 VACE + SeedVR2")
+    print("✨ Stage 2 — MiniMax pi-H3 + Fun ControlNet 2.0 寫實成片引擎")
+    print("   吃進 Stage 1 景深/骨架導軌與場景人物動作 → 4步電影級寫實 + 立體聲")
     print("========================================================")
 
     # 1. Pick Shot
@@ -492,100 +564,112 @@ def run_cli(argv: Optional[Sequence[str]] = None) -> int:
     print(f"   • 場景資產: {scene_info.get('name', '-')} ({scene_info.get('description', '')})")
     print(f"   • 人物數量: {len(chars_info)} 位 | 道具數量: {len(props_info)} 件 | 運鏡: {cam_preset}")
 
-    # 2. Scene fine details (mirrors Stage 1, with finer realism controls)
     lighting_map = dict(LIGHTING_PRESETS)
     lens_map = dict(LENS_PRESETS)
-    scene_ref_override: Optional[str] = None
 
+    # 2. Scene fine details & audio atmosphere
     if interactive:
-        print("\n--- [1/4] 場景細節與光影設定 (細化 Stage 1 場景) ---")
-        lighting_key = _prompt_choice("選擇光影與時段氛圍：", LIGHTING_PRESETS, default_idx=1)
+        print("\n--- [1/4] 場景細節、光影與環境音效 (細化 Stage 1 場景) ---")
+        lighting_key = _prompt_choice("選擇光影與時段氛圍：", LIGHTING_PRESETS, default_idx=0)
         scene_detail = _prompt_text(
-            "補充場景材質/建築/天氣/氛圍細節 (例：濕潤石板路反光、玻璃帷幕、柔和散景行人)",
-            default="rich realistic architectural materials, subtle depth atmosphere, natural reflections",
+            "補充場景材質/建築/天氣/氛圍細節 (例：石板廣場反光、古典建築立面、微風吹拂樹葉)",
+            default="rich realistic architectural textures, subtle depth atmosphere, natural reflections",
         )
-        if _prompt_yes_no("是否更換或額外指定一張場景參考圖？（預設沿用 Stage 1 場景圖）", default=False):
-            picked = _pick_image_optional("選擇新的場景參考圖")
-            if picked:
-                scene_ref_override = str(picked)
+        audio_desc = _prompt_text(
+            "環境音效或對白氛圍 (pi-H3 會同步生成立體聲，例：柔和腳步聲、微風與城市環境音)",
+            default="natural outdoor ambient sound, subtle footsteps on stone pavement, gentle breeze",
+        )
     else:
         lighting_key = args.lighting or "golden_hour"
-        scene_detail = args.scene_detail or "rich realistic architectural materials, subtle depth atmosphere"
+        scene_detail = args.scene_detail or "rich realistic architectural textures, natural reflections"
+        audio_desc = args.audio or "natural ambient sound matching the environment, soft footsteps"
 
     lighting_desc = lighting_map[lighting_key]
 
-    # 3. Per-character fine details (mirrors Stage 1 character loop, with finer realism controls)
+    # 3. Per-character fine details
     char_details: List[Dict[str, str]] = []
     if interactive and chars_info:
-        print("\n--- [2/4] 各人物細部外觀與神態設定 ---")
+        print("\n--- [2/4] 各人物細部外觀、服裝與神態設定 ---")
     for idx, ch in enumerate(chars_info):
         cname = ch.get("name", f"char_{idx + 1}")
         base_desc = ch.get("description", "")
         action = ch.get("action", "")
-        ref_img = ch.get("ref_image", "")
-        ref_override = ""
-
         if interactive:
             print(f"\n  👤 人物 #{idx + 1} [{cname}] (Stage 1: {base_desc or '白模人物'} | 動作: {action})")
             fine = _prompt_text(
                 f"補充人物 #{idx + 1} 的臉部/表情/服裝材質/髮型細節",
-                default="natural skin texture, detailed realistic clothing fabric, lifelike facial expression and gaze",
+                default="natural skin texture, detailed realistic clothing fabric, lifelike facial expression",
             )
-            if _prompt_yes_no(f"是否更換人物 #{idx + 1} 的參考圖？（預設沿用 {Path(ref_img).name if ref_img else '無'}）", default=False):
-                picked = _pick_image_optional(f"選擇人物 #{idx + 1} 的參考圖")
-                if picked:
-                    ref_override = str(picked)
         else:
             fine = (
                 args.char_detail[idx]
                 if idx < len(args.char_detail)
                 else "natural skin texture, detailed realistic clothing fabric, lifelike expression"
             )
-
         char_details.append({
             "name": cname,
             "base_desc": base_desc,
             "fine_detail": fine,
             "action": action,
-            "ref_image": ref_img,
-            "ref_override": ref_override,
         })
 
-    # 4. Cinematography, Control Mode, Quality Tier & SeedVR2 Upscale
+    # 4. Cinematography, extra prompt, ControlNet & Output specs
     if interactive:
-        print("\n--- [3/4] 攝影機鏡頭質感 ---")
-        lens_key = _prompt_choice("選擇鏡頭焦段與成片質感：", LENS_PRESETS, default_idx=0)
+        print("\n--- [3/4] 攝影機鏡頭質感與自由補充 Prompt ---")
+        lens_key = _prompt_choice("選擇鏡頭焦段與電影質感：", LENS_PRESETS, default_idx=0)
+        extra_prompt = _prompt_text("額外想補充的導演指令/畫面細節 (Enter 跳過)", default="")
 
-        print("\n--- [4/4] 控制引導與畫質速度設定 (Mac M4 Max 最佳化) ---")
+        print("\n--- [4/4] Fun ControlNet 2.0 導軌與 pi-H3 成片設定 ---")
         control_mode = _prompt_choice(
             "選擇 Stage 1 導軌控制模式：",
             [
-                ("depth+pose", "景深 + 骨架雙重鎖定（推薦，場景運鏡與人物四肢都最穩）"),
-                ("depth", "純景深鎖定（場景透視與鏡頭推進最自然）"),
-                ("pose", "純骨架鎖定（人物動作準確、背景由參考圖自由發揮）"),
+                ("depth", "景深鎖定（推薦，最貼合場景建築與鏡頭推進，服裝人物最自然）"),
+                ("depth+pose", "景深 + 骨架雙重鎖定（人物四肢動作最精準）"),
+                ("pose", "純骨架鎖定（人物走位精準、場景細節最自由）"),
             ],
             default_idx=0,
         )
-        strength_str = _prompt_text("導軌控制強度 [0.5 ~ 1.0，預設 0.82]", default="0.82")
+        strength_str = _prompt_text("ControlNet 導軌強度 [0.5 ~ 1.0，預設 0.80]", default="0.80")
         try:
             strength = max(0.3, min(1.2, float(strength_str)))
         except ValueError:
-            strength = 0.82
+            strength = 0.80
 
-        tier = _prompt_choice(
-            "選擇 AI 寫實重繪模型檔位：",
-            [
-                ("fast", "Wan 2.1 VACE 1.3B FP16 + CausVid 加速 LoRA（最快預覽細化，8 步）"),
-                ("quality", "Wan 2.1 VACE 14B Q4_K_M GGUF + Lightx2v 4-6 步蒸餾（電影級高寫實）"),
-            ],
+        size_key = _prompt_choice("選擇生成解析度 (32 倍數)：", SIZE_PRESETS, default_idx=0)
+        width, height = _parse_size(size_key)
+
+        dur_str = _prompt_choice("選擇影片總長度 (24fps，超過 5.2 秒自動無縫接續分段)：", DURATION_PRESETS, default_idx=0)
+        seg_frames = split_h3_segments(float(dur_str))
+        num_frames = sum(seg_frames)
+
+        steps_str = _prompt_choice(
+            "選擇 pi-H3 採樣步數：",
+            [("4", "4 步高品質電影寫實 (推薦)"), ("2", "2 步極速草稿")],
             default_idx=0,
         )
+        steps = int(steps_str)
+
+        first_frame_path = None
+        if _prompt_yes_no("是否額外指定一張首幀圖 (first_frame) 鎖定開頭畫面？", default=False):
+            picked = _pick_image_optional("選擇首幀錨定圖")
+            if picked:
+                first_frame_path = str(picked)
+
         upscale_1080p = _prompt_yes_no("成片後是否自動串接現有 SeedVR2 3B 放大至 1080p？", default=False)
     else:
         lens_key = args.lens or "35mm_cinema"
-        control_mode = args.control_mode or "depth+pose"
-        strength = float(args.strength if args.strength is not None else 0.82)
-        tier = args.tier or "fast"
+        extra_prompt = args.prompt or ""
+        control_mode = args.control_mode or "depth"
+        strength = float(args.strength if args.strength is not None else 0.80)
+        width, height = _parse_size(args.size) if args.size else (672, 384)
+        if args.seconds is not None:
+            seg_frames = split_h3_segments(float(args.seconds))
+            num_frames = sum(seg_frames)
+        else:
+            seg_frames = [align_h3_frames(args.frames if args.frames is not None else 73)]
+            num_frames = seg_frames[0]
+        steps = int(args.steps)
+        first_frame_path = str(Path(args.first_frame).expanduser().resolve()) if args.first_frame else None
         upscale_1080p = bool(args.upscale_1080p)
 
     lens_desc = lens_map[lens_key]
@@ -599,19 +683,16 @@ def run_cli(argv: Optional[Sequence[str]] = None) -> int:
         prop_names=prop_names,
         camera_preset=cam_preset,
         lens_desc=lens_desc,
+        audio_desc=audio_desc,
+        user_extra_prompt=extra_prompt,
     )
 
-    print("\n📝 組合完成的 Stage 2 寫實提示詞：")
+    print("\n📝 組合完成的 Stage 2 pi-H3 寫實提示詞：")
     print(f"   {final_prompt}\n")
 
-    # Show missing weights clearly before downloading
-    ready, missing = check_stage2_models(
-        tier=tier,
-        use_speed_lora=not args.no_speed_lora,
-        upscale_with_seedvr2=upscale_1080p,
-    )
+    _ready, missing = check_stage2_models(steps=steps, upscale_with_seedvr2=upscale_1080p)
     if missing and not args.dry_run:
-        print(f"📦 本次需要下載 {len(missing)} 個 Wan 2.1 VACE 模型檔案（皆為免審核開源權重，下載後永久重用）：")
+        print(f"📦 本次需要下載 {len(missing)} 個模型檔案（免審核開源權重，下載後永久重用）：")
         for m in missing:
             print(f"   • {m.title} ({m.approx_size})")
         if interactive and not _prompt_yes_no("是否立即下載並開始渲染？", default=True):
@@ -620,20 +701,23 @@ def run_cli(argv: Optional[Sequence[str]] = None) -> int:
 
     stage2_cfg: Dict[str, object] = {
         "shot": shot_dir.name,
-        "tier": tier,
-        "use_speed_lora": not args.no_speed_lora,
         "control_mode": control_mode,
         "control_strength": strength,
+        "control_end_percent": float(args.end_percent),
         "lighting": lighting_key,
         "lens": lens_key,
         "scene_detail": scene_detail,
-        "scene_ref_override": scene_ref_override or "",
+        "audio_desc": audio_desc,
+        "extra_prompt": extra_prompt,
         "characters": char_details,
+        "first_frame_image": first_frame_path or "",
+        "width": width,
+        "height": height,
+        "num_frames": num_frames,
+        "segment_frames": seg_frames,
+        "steps": steps,
         "upscale_1080p": upscale_1080p,
         "prompt": final_prompt,
-        "negative_prompt": args.negative_prompt,
-        "steps": args.steps,
-        "cfg": args.cfg,
         "seed": args.seed if args.seed is not None else random.randint(1, 2**31 - 1),
     }
 
