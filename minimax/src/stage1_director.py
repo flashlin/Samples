@@ -813,7 +813,10 @@ def execute_stage1_shot(
         draft_mp4 = _encode_frames_to_mp4(draft_dir, "frame_%04d.png", stage1_dir / "draft.mp4", fps=shot_cfg["fps"])
         norm_depth = _normalize_depth_frames(depth_dir, shot_cfg["num_frames"])
         depth_mp4 = _encode_frames_to_mp4(norm_depth, "depth_%04d.png", stage1_dir / "depth.mp4", fps=shot_cfg["fps"])
-        pose_mp4 = render_pose_video_from_json(pose_json, stage1_dir / "pose.mp4", fps=shot_cfg["fps"])
+        pose_tracks_json = stage1_dir / "pose_tracks.json"
+        if pose_json.is_file():
+            shutil.copy2(pose_json, pose_tracks_json)
+        pose_mp4 = render_pose_video_from_json(pose_tracks_json if pose_tracks_json.is_file() else pose_json, stage1_dir / "pose.mp4", fps=shot_cfg["fps"])
 
         first_frame = stage1_dir / "first_frame.png"
         frame1 = draft_dir / "frame_0001.png"
@@ -825,6 +828,7 @@ def execute_stage1_shot(
         "draft_mp4": str(draft_mp4.resolve()),
         "depth_mp4": str(depth_mp4.resolve()),
         "pose_mp4": str(pose_mp4.resolve()),
+        "pose_tracks": str(pose_tracks_json.resolve()),
         "first_frame": str(first_frame.resolve()),
     }
     save_shot_config(shot_path, shot_cfg)

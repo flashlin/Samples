@@ -44,15 +44,131 @@ def align_h3_frames(num_frames: int) -> int:
     return 17 * k + 5
 
 
-def split_h3_segments(total_seconds: float, max_seg_seconds: float = 5.2, fps: int = H3_FPS) -> List[int]:
+def split_h3_segments(total_seconds: float, max_seg_seconds: float = 10.2, fps: int = H3_FPS) -> List[int]:
     """
     Split a desired total duration (seconds) into 1..N seamless MiniMax H3 segments,
-    each snapped to the native `17k + 5` frame grid (e.g., 20s -> 4 x 124 frames = 20.7s).
+    each snapped to the native `17k + 5` frame grid.
+    MiniMax H3 is trained on 5-15s continuous shots, so defaulting to ~10.2s per segment
+    makes a 20s video just 2 seamless 10s shots (instead of 4), minimizing handoff seams.
     """
     secs = max(1.0, float(total_seconds))
     n_segs = max(1, int(np.ceil(secs / max_seg_seconds)))
     per_seg_frames = align_h3_frames(int(round((secs / n_segs) * fps)))
     return [per_seg_frames] * n_segs
+
+
+def _x_to_screen_region(nx: float) -> str:
+    if nx < 0.38:
+        return "on the left side of the frame"
+    if nx > 0.62:
+        return "on the right side of the frame"
+    return "in the center of the frame"
+
+
+def analyze_segment_blocking(
+    pose_tracks_path: Optional[Path],
+    seg_frame_counts: List[int],
+) -> List[List[Dict[str, object]]]:
+    """
+    Analyze Stage 1's per-frame 2D screen projections (`pose_tracks.json`) for each Stage 2
+    segment so Stage 2 knows:
+      - Which characters are ACTUALLY visible on screen during each segment (omits characters
+        who already walked off-screen so they never repeat in later segments!).
+      - Exact left/center/right screen position (ordered left-to-right so each silhouette in
+        the depth map maps unambiguously to the right person's appearance & outfit!).
+      - Actual in-segment screen motion (moving closer, crossing left->right, exiting frame).
+    Returns a list (one entry per segment) of visible character blocking dicts ordered left-to-right.
+    """
+    import json
+
+    n_segs = len(seg_frame_counts)
+    if pose_tracks_path is None or not Path(pose_tracks_path).is_file():
+        return [[] for _ in range(n_segs)]
+
+    data = json.loads(Path(pose_tracks_path).read_text(encoding="utf-8"))
+    width = max(1.0, float(data.get("width", 672)))
+    height = max(1.0, float(data.get("height", 384)))
+    frames = data.get("frames", [])
+    total_src = len(frames)
+    if total_src == 0:
+        return [[] for _ in range(n_segs)]
+
+    total_dst = max(1, sum(int(c) for c in seg_frame_counts))
+    result: List[List[Dict[str, object]]] = []
+    dst_cursor = 0
+
+    for seg_len in seg_frame_counts:
+        f0 = int(round((dst_cursor / total_dst) * (total_src - 1)))
+        f1 = int(round(((dst_cursor + seg_len - 1) / total_dst) * (total_src - 1)))
+        f0 = max(0, min(total_src - 1, f0))
+        f1 = max(f0, min(total_src - 1, f1))
+        dst_cursor += seg_len
+
+        seg_slice = frames[f0 : f1 + 1]
+        n_slice = max(1, len(seg_slice))
+
+        # Collect per-character screen samples across this segment
+        per_char: Dict[str, List[Tuple[int, float, float, float]]] = {}
+        for local_i, frame_chars in enumerate(seg_slice):
+            for ch in frame_chars:
+                cname = ch.get("name", "")
+                joints = ch.get("joints", {})
+                # Prefer chest/neck/pelvis anchor for stable screen presence
+                anchor = joints.get("neck") or joints.get("head") or joints.get("pelvis")
+                if anchor is None and joints:
+                    anchor = next(iter(joints.values()))
+                if anchor is None:
+                    continue
+                px, py, pz = float(anchor[0]), float(anchor[1]), float(anchor[2])
+                nx, ny = px / width, py / height
+                in_frame = (pz > 0.25) and (-0.06 <= nx <= 1.06) and (-0.08 <= ny <= 1.08)
+                if in_frame:
+                    per_char.setdefault(cname, []).append((local_i, nx, ny, pz))
+
+        seg_entries: List[Dict[str, object]] = []
+        for cname, samples in per_char.items():
+            vis_ratio = len(samples) / float(n_slice)
+            if vis_ratio < 0.12:
+                continue
+            first_i, sx, _sy, sz = samples[0]
+            last_i, ex, _ey, ez = samples[-1]
+            dx = ex - sx
+            dz = ez - sz
+
+            enters = first_i > int(n_slice * 0.15)
+            exits = last_i < int(n_slice * 0.85)
+            exit_dir = "right" if ex >= 0.5 else "left"
+            enter_dir = "left" if sx < 0.5 else "right"
+
+            motion_bits: List[str] = []
+            if enters:
+                motion_bits.append(f"entering from the {enter_dir}")
+            if abs(dx) >= 0.16:
+                motion_bits.append("walking from left to right" if dx > 0 else "walking from right to left")
+            elif dz <= -0.35:
+                motion_bits.append("walking forward closer to the camera")
+            elif dz >= 0.35:
+                motion_bits.append("walking deeper into the scene")
+            if exits:
+                motion_bits.append(f"exiting off-screen to the {exit_dir}")
+
+            seg_entries.append({
+                "name": cname,
+                "visible_ratio": round(vis_ratio, 3),
+                "start_x": round(sx, 3),
+                "end_x": round(ex, 3),
+                "start_region": _x_to_screen_region(sx),
+                "end_region": _x_to_screen_region(ex),
+                "enters_frame": enters,
+                "exits_frame": exits,
+                "motion_summary": ", ".join(motion_bits),
+            })
+
+        # Sort visible characters strictly left-to-right for unambiguous spatial mapping!
+        seg_entries.sort(key=lambda item: float(item["start_x"]))
+        result.append(seg_entries)
+
+    return result
 
 
 def slice_control_video_segments(

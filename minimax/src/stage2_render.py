@@ -49,6 +49,7 @@ from stage2_workflow import (
     H3_FPS,
     align_h3_frames,
     align_h3_size,
+    analyze_segment_blocking,
     build_pih3_control_workflow,
     prepare_control_video,
     slice_control_video_segments,
@@ -79,8 +80,8 @@ SIZE_PRESETS: List[Tuple[str, str]] = [
 
 DURATION_PRESETS: List[Tuple[str, str]] = [
     ("5.2", "約 5.2 秒 (單段 124 frames @ 24fps，標準電影鏡頭)"),
-    ("10", "約 10 秒 (2 段無縫接續 @ 24fps)"),
-    ("20", "約 20 秒 (4 段無縫接續 @ 24fps，長鏡頭)"),
+    ("10", "約 10 秒 (單段 243 frames @ 24fps，一鏡到底無接縫)"),
+    ("20", "約 20 秒 (2 段 × 10 秒無縫接續 @ 24fps，自動分段控角)"),
     ("3.0", "約 3.0 秒 (單段 73 frames @ 24fps，快速驗證)"),
 ]
 
@@ -230,20 +231,73 @@ def compose_stage2_prompt(
     lens_desc: str,
     audio_desc: str = "",
     user_extra_prompt: str = "",
+    *,
+    segment_blocking: Optional[Sequence[Dict[str, object]]] = None,
+    seg_idx: int = 1,
+    total_segs: int = 1,
+    segment_beat: str = "",
 ) -> str:
     """
-    Combine Stage 1's structured scene/character/pose/blocking metadata with Stage 2's
-    fine photorealistic details & audio cues into a cohesive live-action prompt for pi-H3.
+    Combine Stage 1's per-segment screen visibility & spatial blocking (`pose_tracks.json`)
+    with Stage 2's fine photorealistic details & audio cues into a cohesive live-action prompt.
+
+    Key anti-duplication & anti-repetition safeguards:
+      1. When `segment_blocking` is provided, ONLY characters actually visible inside this segment's
+         camera view are included (characters who already walked off-screen are dropped so they
+         never re-enter repeatedly in later segments!).
+      2. Visible characters are ordered left-to-right with explicit screen region labels
+         ("on the left side of the frame", "on the right side of the frame") and exact headcount,
+         preventing the model from painting two silhouettes as identical twin outfits/faces.
+      3. Continuation segments (`seg_idx > 1`) explicitly instruct continuity from the opening
+         frame without re-introducing exited characters.
     """
     parts: List[str] = [
         "Photorealistic live-action cinema footage, real people in a real-world location, natural lighting and textures."
     ]
+    if seg_idx > 1:
+        parts.append(
+            "Seamless continuous continuation from the exact opening frame, keeping identical faces, "
+            "outfits, lighting, and camera motion without introducing duplicate people or repeating exited passersby."
+        )
 
     scene_bits = [b.strip() for b in (scene_base_desc, scene_detail, lighting_desc) if b and b.strip()]
     if scene_bits:
         parts.append("Setting: " + ", ".join(scene_bits) + ".")
 
-    if character_details:
+    if segment_blocking is not None and len(segment_blocking) > 0:
+        char_by_name = {ch.get("name", ""): ch for ch in character_details}
+        char_clauses: List[str] = []
+        for b in segment_blocking:
+            cname = str(b.get("name", ""))
+            ch = char_by_name.get(cname, {})
+            base = ch.get("base_desc", "").strip()
+            detail = ch.get("fine_detail", "").strip()
+            desc_parts = [x for x in (base, detail) if x]
+            region = str(b.get("start_region", "in the frame"))
+            motion = str(b.get("motion_summary", "")).strip()
+            if not motion:
+                action_key = ch.get("action", "").strip()
+                motion = ACTION_DESCRIPTIONS.get(action_key, action_key.replace("_", " "))
+            who = ", ".join(desc_parts) if desc_parts else f"subject {cname}"
+            clause = f"{region}, {who}"
+            if motion:
+                clause += f" is {motion}"
+            char_clauses.append(clause)
+
+        n_vis = len(char_clauses)
+        if n_vis == 1:
+            header = "Foreground Subject (exactly one single foreground person, no duplicate people): "
+        else:
+            header = (
+                f"Foreground Subjects (exactly {n_vis} distinct people with completely different "
+                f"appearances and outfits, left to right, never duplicated): "
+            )
+        parts.append(header + "; ".join(char_clauses) + ".")
+    elif segment_blocking is not None and len(segment_blocking) == 0 and character_details:
+        # All scripted characters exited frame in this segment — describe pure environment continuation
+        parts.append("Foreground Subjects: no scripted foreground characters remain in frame; focus on the scenic environment.")
+    elif character_details:
+        # Fallback when legacy shot has no pose_tracks.json
         char_clauses = []
         for idx, ch in enumerate(character_details, start=1):
             base = ch.get("base_desc", "").strip()
@@ -264,6 +318,9 @@ def compose_stage2_prompt(
 
     cam_desc = CAMERA_DESCRIPTIONS.get(camera_preset, camera_preset.replace("_", " "))
     parts.append(f"Camera: {cam_desc}, {lens_desc}.")
+
+    if segment_beat and segment_beat.strip():
+        parts.append(f"Scene beat (part {seg_idx}/{total_segs}): {segment_beat.strip().rstrip('.')}.")
 
     if user_extra_prompt and user_extra_prompt.strip():
         parts.append(user_extra_prompt.strip().rstrip(".") + ".")
@@ -321,7 +378,12 @@ def run_stage2_render(
     control_strength = float(stage2_cfg.get("control_strength", 0.80))
     control_end_percent = float(stage2_cfg.get("control_end_percent", 0.90))
     upscale = bool(stage2_cfg.get("upscale_1080p", False))
-    prompt = str(stage2_cfg["prompt"])
+    prompt = str(stage2_cfg.get("prompt", ""))
+    raw_seg_prompts = stage2_cfg.get("segment_prompts")
+    if isinstance(raw_seg_prompts, list) and len(raw_seg_prompts) == len(seg_frame_counts):
+        seg_prompts = [str(p) for p in raw_seg_prompts]
+    else:
+        seg_prompts = [prompt] * len(seg_frame_counts)
 
     # Prepare full control guide video & slice seamlessly per segment
     full_control_path = prepare_control_video(
@@ -348,7 +410,7 @@ def run_stage2_render(
     # Save segment 1 workflow JSON for inspection / dry-run
     seg1_ctrl_comfy = stage_into_comfy_input(seg_control_paths[0], f"{run_tag}_s01")
     seg1_workflow = build_pih3_control_workflow(
-        prompt=prompt,
+        prompt=seg_prompts[0],
         control_video_name=seg1_ctrl_comfy,
         width=width,
         height=height,
@@ -374,6 +436,7 @@ def run_stage2_render(
     stage2_cfg["height"] = height
     stage2_cfg["num_frames"] = total_frames
     stage2_cfg["segment_frames"] = seg_frame_counts
+    stage2_cfg["segment_prompts"] = seg_prompts
     stage2_cfg["fps"] = H3_FPS
     stage2_cfg["steps"] = steps
     stage2_cfg["seed"] = seed
@@ -413,13 +476,15 @@ def run_stage2_render(
     next_first_frame = initial_first_frame
     total_segs = len(seg_frame_counts)
     try:
-        for seg_idx, (seg_len, seg_ctrl_path) in enumerate(zip(seg_frame_counts, seg_control_paths), start=1):
+        for seg_idx, (seg_len, seg_ctrl_path, seg_prompt) in enumerate(
+            zip(seg_frame_counts, seg_control_paths, seg_prompts), start=1
+        ):
             comfy_ctrl = seg1_ctrl_comfy if seg_idx == 1 else stage_into_comfy_input(seg_ctrl_path, f"{run_tag}_s{seg_idx:02d}")
             wf = (
                 seg1_workflow
                 if seg_idx == 1
                 else build_pih3_control_workflow(
-                    prompt=prompt,
+                    prompt=seg_prompt,
                     control_video_name=comfy_ctrl,
                     width=width,
                     height=height,
@@ -509,7 +574,13 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
         default=[],
         help="Fine appearance detail for each character (repeatable in character order)",
     )
-    parser.add_argument("--prompt", default="", help="Optional extra director prompt added to Stage 1+2 description")
+    parser.add_argument("--prompt", default="", help="Optional extra director prompt added to all segments")
+    parser.add_argument(
+        "--segment-prompt",
+        action="append",
+        default=[],
+        help="Optional per-segment story beat prompt (repeatable for segment 1, segment 2, ...)",
+    )
     parser.add_argument("--audio", default="", help="Ambient sound / dialogue description for pi-H3 stereo audio")
     parser.add_argument("--first-frame", default=None, help="Optional first-frame image path to anchor shot start")
     parser.add_argument("--control-mode", choices=list(CONTROL_MODES), default=None, help="Control guide mode")
@@ -638,9 +709,20 @@ def run_cli(argv: Optional[Sequence[str]] = None) -> int:
         size_key = _prompt_choice("選擇生成解析度 (32 倍數)：", SIZE_PRESETS, default_idx=0)
         width, height = _parse_size(size_key)
 
-        dur_str = _prompt_choice("選擇影片總長度 (24fps，超過 5.2 秒自動無縫接續分段)：", DURATION_PRESETS, default_idx=0)
+        dur_str = _prompt_choice("選擇影片總長度 (24fps，超過 10 秒自動以 10 秒為單位無縫分段)：", DURATION_PRESETS, default_idx=0)
         seg_frames = split_h3_segments(float(dur_str))
         num_frames = sum(seg_frames)
+
+        seg_beats: List[str] = []
+        if len(seg_frames) > 1:
+            print(f"\n🎞️  本次將分為 {len(seg_frames)} 段無縫生成（每段會自動偵測該段畫面內實際出現的人物）。")
+            if _prompt_yes_no("是否要為每一段補充不同的劇情變化？（Enter 跳過則完全交由 Stage 1 走位自動推導）", default=False):
+                t_acc = 0.0
+                for si, sf in enumerate(seg_frames, start=1):
+                    t_end = t_acc + sf / H3_FPS
+                    beat = _prompt_text(f"第 {si}/{len(seg_frames)} 段 ({t_acc:.1f}s ~ {t_end:.1f}s) 劇情補充", default="")
+                    seg_beats.append(beat)
+                    t_acc = t_end
 
         steps_str = _prompt_choice(
             "選擇 pi-H3 採樣步數：",
@@ -668,6 +750,7 @@ def run_cli(argv: Optional[Sequence[str]] = None) -> int:
         else:
             seg_frames = [align_h3_frames(args.frames if args.frames is not None else 73)]
             num_frames = seg_frames[0]
+        seg_beats = list(args.segment_prompt or [])
         steps = int(args.steps)
         first_frame_path = str(Path(args.first_frame).expanduser().resolve()) if args.first_frame else None
         upscale_1080p = bool(args.upscale_1080p)
@@ -675,20 +758,36 @@ def run_cli(argv: Optional[Sequence[str]] = None) -> int:
     lens_desc = lens_map[lens_key]
     prop_names = [p.get("name", "") for p in props_info if p.get("name")]
 
-    final_prompt = compose_stage2_prompt(
-        scene_base_desc=scene_info.get("description", ""),
-        scene_detail=scene_detail,
-        lighting_desc=lighting_desc,
-        character_details=char_details,
-        prop_names=prop_names,
-        camera_preset=cam_preset,
-        lens_desc=lens_desc,
-        audio_desc=audio_desc,
-        user_extra_prompt=extra_prompt,
-    )
+    # Automatically analyze Stage 1's pose_tracks.json per segment so each segment ONLY
+    # describes characters actually on screen with exact left/center/right spatial mapping!
+    pose_tracks_path = shot_dir / "stage1" / "pose_tracks.json"
+    has_tracks = pose_tracks_path.is_file()
+    seg_blockings = analyze_segment_blocking(pose_tracks_path, seg_frames) if has_tracks else [None] * len(seg_frames)
 
-    print("\n📝 組合完成的 Stage 2 pi-H3 寫實提示詞：")
-    print(f"   {final_prompt}\n")
+    seg_prompts: List[str] = []
+    for si in range(len(seg_frames)):
+        beat = seg_beats[si] if si < len(seg_beats) else ""
+        sp = compose_stage2_prompt(
+            scene_base_desc=scene_info.get("description", ""),
+            scene_detail=scene_detail,
+            lighting_desc=lighting_desc,
+            character_details=char_details,
+            prop_names=prop_names,
+            camera_preset=cam_preset,
+            lens_desc=lens_desc,
+            audio_desc=audio_desc,
+            user_extra_prompt=extra_prompt,
+            segment_blocking=seg_blockings[si],
+            seg_idx=si + 1,
+            total_segs=len(seg_frames),
+            segment_beat=beat,
+        )
+        seg_prompts.append(sp)
+
+    final_prompt = seg_prompts[0]
+    print(f"\n📝 組合完成的 Stage 2 pi-H3 寫實提示詞（共 {len(seg_prompts)} 段，已套用逐段角色空間對應）：")
+    for si, sp in enumerate(seg_prompts, start=1):
+        print(f"   [段落 {si}/{len(seg_prompts)}] {sp}\n")
 
     _ready, missing = check_stage2_models(steps=steps, upscale_with_seedvr2=upscale_1080p)
     if missing and not args.dry_run:
@@ -709,6 +808,7 @@ def run_cli(argv: Optional[Sequence[str]] = None) -> int:
         "scene_detail": scene_detail,
         "audio_desc": audio_desc,
         "extra_prompt": extra_prompt,
+        "segment_beats": seg_beats,
         "characters": char_details,
         "first_frame_image": first_frame_path or "",
         "width": width,
@@ -718,6 +818,7 @@ def run_cli(argv: Optional[Sequence[str]] = None) -> int:
         "steps": steps,
         "upscale_1080p": upscale_1080p,
         "prompt": final_prompt,
+        "segment_prompts": seg_prompts,
         "seed": args.seed if args.seed is not None else random.randint(1, 2**31 - 1),
     }
 

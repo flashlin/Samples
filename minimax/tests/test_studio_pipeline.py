@@ -30,6 +30,7 @@ from stage2_render import compose_stage2_prompt
 from stage2_workflow import (
     align_h3_frames,
     align_h3_size,
+    analyze_segment_blocking,
     build_pih3_control_workflow,
     prepare_control_video,
     slice_control_video_segments,
@@ -89,9 +90,60 @@ class TestStage2PiH3ControlWorkflow(unittest.TestCase):
         self.assertEqual(align_h3_frames(17), 22)
         self.assertEqual((align_h3_frames(60) - 5) % 17, 0)
         segs_20s = split_h3_segments(20.0)
-        self.assertEqual(len(segs_20s), 4)
+        self.assertEqual(len(segs_20s), 2)
         self.assertTrue(all((f - 5) % 17 == 0 for f in segs_20s))
-        self.assertAlmostEqual(sum(segs_20s) / 24.0, 20.67, delta=1.0)
+        self.assertAlmostEqual(sum(segs_20s) / 24.0, 20.25, delta=1.0)
+
+    def test_analyze_segment_blocking_drops_exited_characters_and_maps_left_right(self):
+        import json
+
+        with tempfile.TemporaryDirectory(prefix="pose_tracks_test_") as tmp:
+            tracks_path = Path(tmp) / "pose_tracks.json"
+            frames = []
+            # 20 frames total:
+            # - Frames 0..9 (Segment 1): man starts left (x=100) walks right & exits (x=760 by frame 8);
+            #   woman stays right/center (x=480 -> 360) walking closer (z=6.0 -> 4.0)
+            # - Frames 10..19 (Segment 2): man is off-screen right (x=900); woman continues center (x=340, z=4.0 -> 2.2)
+            for i in range(20):
+                man_x = 100.0 + i * 85.0
+                woman_x = 480.0 - i * 8.0
+                woman_z = 6.0 - i * 0.2
+                frames.append([
+                    {"name": "woman_1", "joints": {"neck": [woman_x, 180.0, woman_z]}},
+                    {"name": "man_2", "joints": {"neck": [man_x, 180.0, 4.5]}},
+                ])
+            tracks_path.write_text(json.dumps({"width": 672, "height": 384, "frames": frames}), encoding="utf-8")
+
+            seg_blockings = analyze_segment_blocking(tracks_path, [243, 243])
+            self.assertEqual(len(seg_blockings), 2)
+
+            # Segment 1: man is on the LEFT, woman is on the RIGHT (sorted left-to-right!)
+            self.assertEqual([b["name"] for b in seg_blockings[0]], ["man_2", "woman_1"])
+            self.assertIn("left", seg_blockings[0][0]["start_region"])
+            self.assertTrue(seg_blockings[0][0]["exits_frame"])
+            self.assertIn("right", seg_blockings[0][1]["start_region"])
+
+            # Segment 2: man already exited -> ONLY woman remains visible!
+            self.assertEqual([b["name"] for b in seg_blockings[1]], ["woman_1"])
+
+            char_details = [
+                {"name": "woman_1", "base_desc": "woman in cream trench coat", "fine_detail": "gentle smile", "action": "walk_toward_camera"},
+                {"name": "man_2", "base_desc": "tall man in charcoal coat", "fine_detail": "dark trousers", "action": "walk_left_to_right"},
+            ]
+            p1 = compose_stage2_prompt(
+                "plaza", "cobblestones", "golden hour", char_details, [], "dolly_in", "35mm",
+                segment_blocking=seg_blockings[0], seg_idx=1, total_segs=2,
+            )
+            p2 = compose_stage2_prompt(
+                "plaza", "cobblestones", "golden hour", char_details, [], "dolly_in", "35mm",
+                segment_blocking=seg_blockings[1], seg_idx=2, total_segs=2, segment_beat="camera moves into close-up",
+            )
+            self.assertIn("exactly 2 distinct people", p1)
+            self.assertLess(p1.index("tall man in charcoal coat"), p1.index("woman in cream trench coat"))
+            self.assertIn("exactly one single foreground person", p2)
+            self.assertIn("Seamless continuous continuation", p2)
+            self.assertNotIn("tall man in charcoal coat", p2)
+            self.assertIn("camera moves into close-up", p2)
 
     def test_slice_control_video_segments(self):
         with tempfile.TemporaryDirectory(prefix="h3_slice_test_") as tmp:
