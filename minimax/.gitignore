@@ -4,6 +4,8 @@
 outputs/
 # 由 setup.sh 產生
 ComfyUI/
+third_party/
+models/
 bin/
 __pycache__/
 images/
