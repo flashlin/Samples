@@ -107,6 +107,17 @@ MODEL_SPECS: Dict[str, ModelSpec] = {
         ),
         probe_file="config.json",
     ),
+    "depth_anything": ModelSpec(
+        key="depth_anything",
+        title="Depth Anything V2 Small (Scene Photo -> 3D Blocking Geometry)",
+        repo_id="depth-anything/Depth-Anything-V2-Small-hf",
+        local_dir=MODELS_DIR / "depth-anything-v2-small",
+        required_files=(
+            "config.json",
+            "model.safetensors",
+        ),
+        probe_file="config.json",
+    ),
     "hunyuan3d": ModelSpec(
         key="hunyuan3d",
         title="Tencent Hunyuan3D-2.1 (Backup PBR 3D Generator)",
@@ -143,9 +154,10 @@ MODEL_SPECS: Dict[str, ModelSpec] = {
 }
 
 MODEL_GROUPS: Dict[str, Tuple[str, ...]] = {
-    "default": ("trellis2_main", "trellis2_ss_dec", "dinov3", "grounding_dino", "sam2"),
+    "default": ("trellis2_main", "trellis2_ss_dec", "dinov3", "grounding_dino", "sam2", "depth_anything"),
     "trellis2": ("trellis2_main", "trellis2_ss_dec", "dinov3"),
     "gdino-sam2": ("grounding_dino", "sam2"),
+    "stage1": ("depth_anything",),
     "hunyuan3d": ("hunyuan3d",),
     "body": ("body",),
     "sam3": ("sam3",),
@@ -155,6 +167,7 @@ MODEL_GROUPS: Dict[str, Tuple[str, ...]] = {
         "dinov3",
         "grounding_dino",
         "sam2",
+        "depth_anything",
         "hunyuan3d",
         "body",
         "sam3",

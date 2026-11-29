@@ -1,7 +1,9 @@
 # 隱藏資料夾 (.venv 等)
 .*/
-# 產出檔案
+# 產出檔案與本地資產/分鏡庫
 outputs/
+assets/
+shots/
 # 由 setup.sh 產生
 ComfyUI/
 third_party/

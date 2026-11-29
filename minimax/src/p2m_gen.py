@@ -39,14 +39,15 @@ from p2m_body import run_sam3d_body
 from p2m_hunyuan3d import run_hunyuan3d
 from p2m_segment import segment_image
 from p2m_trellis2 import run_trellis2
+from studio_assets import save_asset_pack
 
 IMAGES_DIR = ROOT_DIR / "images"
 OUTPUTS_DIR = ROOT_DIR / "outputs"
 IMAGE_SUFFIXES = (".jpg", ".jpeg", ".png", ".webp", ".bmp", ".tif", ".tiff")
 
 MODE_LABELS = {
-    "trellis2": "TRELLIS.2-4B (推薦 · Mac MLX · 任意物體／人物 → 高精細 PBR .glb)",
-    "hunyuan3d": "Hunyuan3D-2.1 (備用 · Mac MLX · 水密網格 + PBR .glb)",
+    "trellis2": "TRELLIS.2-4B (推薦 · Mac MLX · 乾淨平滑白模 .glb，速度最快)",
+    "hunyuan3d": "Hunyuan3D-2.1 (備用 · Mac MLX · 水密 .glb)",
     "body": "SAM 3D Body (人體骨架 · MHR 姿態 + Blender Armature .glb / .blend)",
 }
 
@@ -140,11 +141,11 @@ def select_trellis_resolution(cli_resolution: Optional[str]) -> str:
     if cli_resolution is not None:
         return cli_resolution
     choices = [
-        "1024 — 高細節推薦（1024³ O-Voxel，M4 Max 預設）",
-        "512  — 快速預覽（512³ O-Voxel，速度最快）",
-        "1536 — 極致細節（1536³ O-Voxel，耗時較長）",
+        "512  — 推薦白模（512³ 幾何，約 1.5 分鐘，乾淨平滑）",
+        "1024 — 高細節白模（1024³ 幾何，約 4 分鐘）",
+        "1536 — 極致細節（1536³ 幾何，耗時較長）",
     ]
-    picked = fzf_pick(choices, "解析度>")
+    picked = fzf_pick(choices, "幾何解析度>")
     return picked.split()[0]
 
 
@@ -254,8 +255,18 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--decimation-target",
         type=int,
-        default=100000,
-        help="Target face count for TRELLIS.2 mesh export (default: 100000)",
+        default=40000,
+        help="Target face count for clean white-clay mesh export (default: 40000)",
+    )
+    parser.add_argument(
+        "--textured",
+        action="store_true",
+        help="Enable PBR texture generation (default: off — outputs clean fast white clay model)",
+    )
+    parser.add_argument(
+        "--save-asset",
+        default=None,
+        help="Save generated model + reference photo to reusable asset library, e.g. 'props/chair' or 'characters/hero1'",
     )
     parser.add_argument(
         "--remesh",
@@ -365,6 +376,25 @@ def run_cli(argv: Optional[List[str]] = None) -> int:
     if mode == "trellis2" and resolution is None:
         resolution = "1024" if non_interactive else select_trellis_resolution(None)
 
+    save_asset_spec = args.save_asset
+    if save_asset_spec is None and not non_interactive:
+        save_choice = fzf_pick(
+            [
+                "不收錄（僅存至 outputs/）",
+                "收錄至可重複使用道具庫 (assets/props/)",
+                "收錄至可重複使用人物庫 (assets/characters/)",
+            ],
+            "資產庫收錄>",
+        )
+        if "props/" in save_choice:
+            default_name = safe_slug(prompt or image_path.stem)
+            entered = input(f"道具資產名稱 [{default_name}]> ").strip() or default_name
+            save_asset_spec = f"props/{entered}"
+        elif "characters/" in save_choice:
+            default_name = safe_slug(prompt or image_path.stem)
+            entered = input(f"人物資產名稱 [{default_name}]> ").strip() or default_name
+            save_asset_spec = f"characters/{entered}"
+
     save_blend, open_blender_flag = select_blender_action(
         args.save_blend,
         args.open_blender,
@@ -384,9 +414,11 @@ def run_cli(argv: Optional[List[str]] = None) -> int:
     print(f"💬 提示詞  : {prompt or '(空 — 使用 rembg 自動去背主體)'}")
     if mode == "trellis2":
         steps = args.steps or 12
+        clay_mode = not args.textured
+        mode_desc = "乾淨白模 (免貼圖烘焙)" if clay_mode else f"{args.texture_size}px PBR 貼圖"
         print(
-            f"⚙️  設定    : {resolution}³ O-Voxel | {steps} steps | "
-            f"{args.texture_size}px PBR | target={args.decimation_target:,} faces"
+            f"⚙️  設定    : {resolution}³ | {steps} steps | {mode_desc} | "
+            f"target={args.decimation_target:,} faces"
         )
     elif mode == "hunyuan3d":
         steps = args.steps or 30
@@ -416,22 +448,27 @@ def run_cli(argv: Optional[List[str]] = None) -> int:
 
     # Stage 2: 3D Reconstruction
     if mode == "trellis2":
+        clay_mode = not args.textured
+        asset_blend_tmp = (out_dir / "asset.blend") if save_asset_spec else None
         res = run_trellis2(
             seg.extracted_path,
             out_dir,
-            resolution=resolution or "1024",
+            resolution=resolution or "512",
             steps=steps,
             seed=args.seed,
+            clay_mode=clay_mode,
             decimation_target=args.decimation_target,
             texture_size=args.texture_size,
             remesh=args.remesh,
             alpha_mode=args.alpha_mode,
+            asset_name=safe_slug(save_asset_spec.split("/", 1)[-1] if save_asset_spec else image_path.stem),
+            asset_blend_path=asset_blend_tmp,
         )
         glb_path = res.glb_path
         if has_blender:
             target_blend = (out_dir / "scene.blend") if save_blend else None
             if not args.no_preview:
-                print("📸 [Blender] 渲染 4 視角 PBR 預覽圖 (preview.png)...")
+                print("📸 [Blender] 渲染 4 視角白模預覽圖 (preview.png)...")
                 preview_path = render_preview_sheet(
                     glb_path,
                     out_dir / "preview.png",
@@ -439,10 +476,11 @@ def run_cli(argv: Optional[List[str]] = None) -> int:
                 )
                 blend_path = target_blend
             elif target_blend is not None:
-                print("🎬 [Blender] 建立帶 PBR 貼圖與攝影棚燈光的 scene.blend ...")
+                print("🎬 [Blender] 建立帶攝影棚燈光的 scene.blend ...")
                 blend_path = create_objects_blend(glb_path, target_blend)
         extra_meta = {
             "glb_path": str(glb_path),
+            "clay_mode": res.clay_mode,
             "resolution": res.resolution,
             "steps": res.steps,
             "seed": res.seed,
@@ -507,6 +545,24 @@ def run_cli(argv: Optional[List[str]] = None) -> int:
             "elapsed_seconds": round(body_res.elapsed_seconds, 2),
         }
 
+    saved_asset_dir: Optional[Path] = None
+    if save_asset_spec:
+        if "/" in save_asset_spec:
+            cat, aname = save_asset_spec.split("/", 1)
+        else:
+            cat, aname = "props", save_asset_spec
+        blend_for_asset = (out_dir / "asset.blend") if (out_dir / "asset.blend").is_file() else blend_path
+        saved_asset_dir = save_asset_pack(
+            cat,
+            aname,
+            description=prompt or image_path.stem,
+            ref_image=image_path,
+            glb_path=glb_path,
+            blend_path=blend_for_asset,
+            preview_path=preview_path,
+            extra={"source_image": str(image_path), "mode": mode, "clay_mode": not args.textured},
+        )
+
     metadata = {
         "source_image": str(image_path),
         "mode": mode,
@@ -514,6 +570,7 @@ def run_cli(argv: Optional[List[str]] = None) -> int:
         "segmentation": seg.to_metadata(),
         "preview_path": str(preview_path) if preview_path else None,
         "blend_path": str(blend_path) if blend_path else None,
+        "saved_asset_dir": str(saved_asset_dir) if saved_asset_dir else None,
         **extra_meta,
     }
     (out_dir / "metadata.json").write_text(
@@ -530,6 +587,8 @@ def run_cli(argv: Optional[List[str]] = None) -> int:
     print(f"   • GLB 模型 : {glb_path}")
     if blend_path:
         print(f"   • Blender  : {blend_path}")
+    if saved_asset_dir:
+        print(f"   • 資產庫   : {saved_asset_dir} (可於 stage1-shoot.sh 與 Blender 重複使用)")
     print("   👉 Blender 匯入方式：File → Import → glTF 2.0 (.glb/.gltf)")
     print("========================================================")
 

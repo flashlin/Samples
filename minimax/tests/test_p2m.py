@@ -45,8 +45,12 @@ def test_p2m_assets_groups_and_resolution():
         "dinov3",
         "grounding_dino",
         "sam2",
+        "depth_anything",
     ]
     assert all(not s.gated_possible for s in default_specs)
+
+    stage1_specs = p2m_assets.resolve_specs(["stage1"])
+    assert [s.key for s in stage1_specs] == ["depth_anything"]
 
     trellis_specs = p2m_assets.resolve_specs(["trellis2"])
     assert [s.key for s in trellis_specs] == ["trellis2_main", "trellis2_ss_dec", "dinov3"]
@@ -238,6 +242,37 @@ def test_blender_real_body_rig_and_objects_blend(tmp_path):
     assert obj_blend.is_file() and obj_blend.stat().st_size > 10000
     assert preview_png.is_file()
     assert Image.open(preview_png).size == (256, 256)
+
+
+def test_white_clay_export_preserves_3d_volume_and_hits_target(tmp_path):
+    """Ensure Open3D quadric decimation + Blender white-clay GLB preserves 3D bounds without collapsing."""
+    import trimesh
+
+    sphere = trimesh.creation.icosphere(subdivisions=3, radius=0.45)  # 1280 faces
+    verts = np.asarray(sphere.vertices, dtype=np.float32)
+    faces = np.asarray(sphere.faces, dtype=np.int32)
+
+    glb_path = tmp_path / "clay.glb"
+    blend_path = tmp_path / "asset.blend"
+    n_verts, n_faces = p2m_trellis2._export_white_clay_glb(
+        verts,
+        faces,
+        glb_path,
+        target_faces=400,
+        asset_name="TestClaySphere",
+        asset_blend_path=blend_path,
+    )
+    assert glb_path.is_file() and glb_path.stat().st_size > 1000
+    assert n_verts > 100
+    assert 200 <= n_faces <= 450
+
+    scene = trimesh.load(str(glb_path))
+    geom = list(scene.geometry.values())[0] if hasattr(scene, "geometry") else scene
+    extents = geom.vertices.max(axis=0) - geom.vertices.min(axis=0)
+    # All three axes must remain > 0.65 (no collapsed thin plane)
+    assert float(extents.min()) > 0.65
+    # Grounded cleanly at Y=0 in glTF Y-up space
+    assert abs(float(geom.vertices[:, 1].min())) < 0.02
 
 
 def test_gen_p2m_shell_help():
