@@ -4,7 +4,7 @@ set -euo pipefail
 # ==============================================================================
 # setup.sh - 環境與模型一鍵初始化腳本 (Mac Apple Silicon / MPS 專用)
 # 負責安裝：
-# 1. Python 3.12 虛擬環境 (.venv) 與 comfy-cli、ffmpeg (imageio-ffmpeg) 等工具
+# 1. Python 3.12 虛擬環境 (.venv) 與 comfy-cli、mflux (Apple Silicon MLX)、ffmpeg (imageio-ffmpeg) 等工具
 # 2. ComfyUI 最新版 (支援原生 MiniMax H3 0.43.0+)
 # 3. Custom Nodes:
 #    - city96/ComfyUI-GGUF
@@ -17,6 +17,7 @@ set -euo pipefail
 #    - minimax_h3_audio_vae_fp32.safetensors (Audio VAE)
 #    - seedvr2_ema_3b_fp16.safetensors & ema_vae_fp16.safetensors (SeedVR2 3B 放大模型)
 #    - Sulphur 3: s3_w4a8.safetensors、qwen3vl_32b_minimax_h3_w4a8_int8down.safetensors、s3_corrector.safetensors
+#    - ERNIE-Image-Turbo Q8 (Mac MLX / mflux): mflux-community/ernie-image-turbo-mflux-q8 -> models/ernie-image-turbo-q8/
 # 5. Sulphur 3 H3 校正器 custom node (S3_ComfyUI.zip) 與 workflows/ 內的 ComfyUI 工作流程 (給 gen.sh 使用)
 # ==============================================================================
 
@@ -100,6 +101,13 @@ uv pip install --python "$VENV_PYTHON" --cache-dir "$UV_CACHE" \
     comfyui-workflow-templates-json
 rm -f "$ROOT_DIR/.comfy_reqs_fast.txt"
 
+echo "📦 安裝/更新 mflux (Apple Silicon MLX 原生生圖框架，支援 ERNIE-Image-Turbo)..."
+uv pip install --python "$VENV_PYTHON" --cache-dir "$UV_CACHE" --upgrade mflux
+if [ -f "$ROOT_DIR/.venv/bin/mflux-generate-ernie-image-turbo" ]; then
+    ln -sf "$ROOT_DIR/.venv/bin/mflux-generate-ernie-image-turbo" "$ROOT_DIR/bin/mflux-generate-ernie-image-turbo"
+    echo "✅ 已配置本地 mflux-generate-ernie-image-turbo -> $ROOT_DIR/bin/mflux-generate-ernie-image-turbo"
+fi
+
 # 設定 comfy-cli 預設工作區 (先關閉 tracking 避免互動詢問)
 echo "n" | "$VENV_COMFY" tracking disable 2>/dev/null || true
 echo "n" | "$VENV_COMFY" --workspace="$COMFY_DIR" set-default "$COMFY_DIR" 2>/dev/null || true
@@ -138,13 +146,14 @@ rm -rf "$UV_CACHE"
 
 # 5. 建立模型目錄並下載模型 (支援斷點續傳)
 mkdir -p \
+    "$ROOT_DIR/models" \
     "$COMFY_DIR/models/diffusion_models" \
     "$COMFY_DIR/models/text_encoders" \
     "$COMFY_DIR/models/vae" \
     "$COMFY_DIR/models/SEEDVR2"
 
 if [ "${SKIP_MODELS:-0}" = "1" ]; then
-    echo "⏭️ 已設定 SKIP_MODELS=1，略過模型權重下載（將於執行 dev.sh / gen.sh 時自動檢查與補齊）。"
+    echo "⏭️ 已設定 SKIP_MODELS=1，略過模型權重下載（將於執行 dev.sh / gen.sh / gen-ernie-image.sh 時自動檢查與補齊）。"
     "$VENV_PYTHON" "$ROOT_DIR/src/sulphur_assets.py" --comfy-dir "$COMFY_DIR" --skip-models
     "$VENV_PYTHON" "$ROOT_DIR/src/pi_h3_assets.py" --comfy-dir "$COMFY_DIR" --skip-models
 else
@@ -154,10 +163,13 @@ else
     "$VENV_PYTHON" "$ROOT_DIR/src/sulphur_assets.py" --comfy-dir "$COMFY_DIR"
     echo "📥 Checking and downloading pi-H3 models (FL2VA base, INT8 video VAE, 4-step DWD adapter)..."
     "$VENV_PYTHON" "$ROOT_DIR/src/pi_h3_assets.py" --comfy-dir "$COMFY_DIR" --steps 4
+    echo "📥 正在檢查與下載最新 ERNIE-Image-Turbo Q8 (Mac MLX) 權重模型..."
+    "$VENV_PYTHON" "$ROOT_DIR/src/ernie_image_assets.py"
 fi
 
 echo "========================================================"
 echo "🎉 setup.sh 執行完畢！所有環境與工具已準備就緒。"
 echo "👉 現在可以執行 ./dev.sh 或 ./gen.sh (Sulphur 3) 來產生影片！"
 echo "👉 Run ./gen-pi-h3.sh to generate a video with pi-H3"
+echo "👉 執行 ./gen-ernie-image.sh 可使用 ERNIE-Image-Turbo Q8 (Mac MLX) 生成圖片！"
 echo "========================================================"
