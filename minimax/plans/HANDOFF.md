@@ -23,9 +23,8 @@
 
 ## Next Steps
 
-1. 把 `prompts/prompt_zimage_social_gaming_xmas.txt` 精簡到 450 tokens 以下（足球、背景、看鏡頭往前放），重跑：
-   `./gen-z-image-turbo.sh --prompt-file prompts/prompt_zimage_social_gaming_xmas.txt --resolution 1600x624 --count 2 --seed 42 -y`
-2. 目視確認足球、聖誕背景、光軌是否出現，回報使用者。
+1. 提示詞已精簡到 414 tokens 並重跑（16:26，2 張 204 秒，無截斷警告）：`outputs/zimage_turbo_social_gaming_xmas_1600x624_20261201_162622_seed_42.png`、`_seed_43.png`。足球、聖誕樹背景、雪、金色光軌都出現。seed 43 看鏡頭、拉霸 087 正確（推薦）；seed 42 看手機、拉霸變成 0887。
+2. 等使用者看圖回饋。
 
 ## Worktree State
 
