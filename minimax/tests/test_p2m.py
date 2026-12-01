@@ -15,6 +15,8 @@ import p2m_segment
 import p2m_trellis2
 import sam3d_mac_patch
 
+SAM3D_VENV_ONLY = "needs .venv-sam3d packages; run: .venv-sam3d/bin/python -m pytest tests/test_p2m.py"
+
 
 def test_sam3d_body_patch_is_idempotent_and_removes_hardcoded_cuda():
     repo = p2m_assets.THIRD_PARTY_DIR / "sam-3d-body"
@@ -167,6 +169,7 @@ def test_required_model_keys_and_cli_parsing():
 
 
 def test_blender_real_body_rig_and_objects_blend(tmp_path):
+    GLTF2 = pytest.importorskip("pygltflib", reason=SAM3D_VENV_ONLY).GLTF2
     blender = p2m_blender.find_blender()
     if blender is None:
         pytest.skip("Blender not installed")
@@ -223,8 +226,6 @@ def test_blender_real_body_rig_and_objects_blend(tmp_path):
     assert out_glb.is_file() and out_glb.stat().st_size > 1000
     assert out_blend is not None and out_blend.is_file() and out_blend.stat().st_size > 10000
 
-    from pygltflib import GLTF2
-
     gltf = GLTF2().load(str(out_glb))
     assert len(gltf.meshes) >= 1
     assert len(gltf.skins) >= 1
@@ -246,7 +247,8 @@ def test_blender_real_body_rig_and_objects_blend(tmp_path):
 
 def test_white_clay_export_preserves_3d_volume_and_hits_target(tmp_path):
     """Ensure Open3D quadric decimation + Blender white-clay GLB preserves 3D bounds without collapsing."""
-    import trimesh
+    trimesh = pytest.importorskip("trimesh", reason=SAM3D_VENV_ONLY)
+    pytest.importorskip("open3d", reason=SAM3D_VENV_ONLY)
 
     sphere = trimesh.creation.icosphere(subdivisions=3, radius=0.45)  # 1280 faces
     verts = np.asarray(sphere.vertices, dtype=np.float32)

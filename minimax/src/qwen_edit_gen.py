@@ -4,7 +4,6 @@ from __future__ import annotations
 import argparse
 import math
 import shlex
-import subprocess
 import sys
 from dataclasses import dataclass
 from datetime import datetime
@@ -14,17 +13,19 @@ from typing import List, Optional, Sequence, Tuple
 from PIL import Image
 
 from image_gen_common import (
-    MIN_DIMENSION,
     OUTPUTS_DIR,
     PROMPTS_DIR,
     SPATIAL_MULTIPLE,
     ask,
+    execute_mflux,
     expected_output_paths,
     find_mflux_bin,
     fzf_pick,
+    normalize_resolution_text,
     order_prompt_choices,
+    parse_dimensions,
+    print_dry_run,
     read_prompt_text,
-    report_saved_outputs,
     resolve_existing_file,
     resolve_positive_int,
     resolve_seeds,
@@ -103,16 +104,9 @@ def auto_resolution(source_size: Tuple[int, int]) -> Tuple[int, int]:
 
 
 def parse_resolution(raw: str, source_size: Tuple[int, int]) -> Tuple[int, int]:
-    cleaned = raw.strip().lower().replace("*", "x").replace("×", "x")
-    if cleaned in ("", AUTO_RESOLUTION):
+    if normalize_resolution_text(raw) in ("", AUTO_RESOLUTION):
         return auto_resolution(source_size)
-    parts = cleaned.split("x")
-    if len(parts) != 2:
-        raise ValueError(f"Invalid resolution '{raw}', expected WxH such as 1568x640 or '{AUTO_RESOLUTION}'")
-    width, height = int(parts[0].strip()), int(parts[1].strip())
-    if width < MIN_DIMENSION or height < MIN_DIMENSION:
-        raise ValueError(f"Width and height must be at least {MIN_DIMENSION}")
-    return snap_to_multiple(width), snap_to_multiple(height)
+    return parse_dimensions(raw)
 
 
 def resolve_resolution(cli_resolution: Optional[str], source_size: Tuple[int, int], non_interactive: bool) -> Tuple[int, int]:
@@ -237,18 +231,8 @@ def run_cli(argv: Optional[Sequence[str]] = None) -> int:
     planned_outputs = expected_output_paths(settings.output_path, settings.seeds)
 
     if args.dry_run:
-        print("🧪 Dry-run command:")
-        print("   " + subprocess.list2cmdline(cmd))
-        for path in planned_outputs:
-            print(f"🖼️  Planned output: {path}")
-        return 0
-
-    settings.output_path.parent.mkdir(parents=True, exist_ok=True)
-    print(f"🚀 Editing -> {settings.output_path.parent} (first run downloads about 38 GB of weights) ...")
-    result = subprocess.run(cmd)
-    if result.returncode != 0:
-        raise SystemExit(result.returncode)
-    return report_saved_outputs(planned_outputs, settings.output_path)
+        return print_dry_run(cmd, planned_outputs)
+    return execute_mflux(cmd, planned_outputs, settings.output_path, "Editing (first run downloads about 38 GB of weights)")
 
 
 if __name__ == "__main__":

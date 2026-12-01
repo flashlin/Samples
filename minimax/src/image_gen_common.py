@@ -5,7 +5,7 @@ import re
 import shutil
 import subprocess
 from pathlib import Path
-from typing import Iterable, List, Optional, Sequence
+from typing import Iterable, List, Optional, Sequence, Tuple
 
 ROOT_DIR = Path(__file__).resolve().parent.parent
 PROMPTS_DIR = ROOT_DIR / "prompts"
@@ -147,3 +147,34 @@ def report_saved_outputs(planned_outputs: Sequence[Path], base_output: Path) -> 
     else:
         print("⚠️  Could not copy paths to clipboard (pbcopy not found or clipboard unavailable)")
     return 0
+
+
+def normalize_resolution_text(raw: str) -> str:
+    return raw.strip().lower().replace("*", "x").replace("×", "x")
+
+
+def parse_dimensions(raw: str) -> Tuple[int, int]:
+    parts = normalize_resolution_text(raw).split("x")
+    if len(parts) != 2 or not all(part.strip().isdigit() for part in parts):
+        raise ValueError(f"Invalid resolution '{raw}', expected WxH such as 1024x1024")
+    width, height = int(parts[0]), int(parts[1])
+    if width < MIN_DIMENSION or height < MIN_DIMENSION:
+        raise ValueError(f"Width and height must be at least {MIN_DIMENSION}")
+    return snap_to_multiple(width), snap_to_multiple(height)
+
+
+def print_dry_run(cmd: Sequence[str], planned_outputs: Sequence[Path]) -> int:
+    print("🧪 Dry-run command:")
+    print("   " + subprocess.list2cmdline(list(cmd)))
+    for path in planned_outputs:
+        print(f"🖼️  Planned output: {path}")
+    return 0
+
+
+def execute_mflux(cmd: Sequence[str], planned_outputs: Sequence[Path], base_output: Path, banner: str) -> int:
+    base_output.parent.mkdir(parents=True, exist_ok=True)
+    print(f"🚀 {banner} -> {base_output.parent} ...")
+    result = subprocess.run(list(cmd))
+    if result.returncode != 0:
+        raise SystemExit(result.returncode)
+    return report_saved_outputs(planned_outputs, base_output)

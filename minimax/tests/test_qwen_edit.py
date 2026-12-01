@@ -149,7 +149,7 @@ def test_run_cli_reports_saved_image(tmp_path, monkeypatch, capsys):
         return _Result()
 
     monkeypatch.setattr(qwen_edit_gen, "find_mflux_bin", lambda name: "/fake/mflux")
-    monkeypatch.setattr(qwen_edit_gen.subprocess, "run", fake_run)
+    monkeypatch.setattr(image_gen_common.subprocess, "run", fake_run)
     monkeypatch.setattr(image_gen_common, "copy_paths_to_clipboard", lambda paths: True)
 
     rc = qwen_edit_gen.run_cli([

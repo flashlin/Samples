@@ -14,7 +14,6 @@ from __future__ import annotations
 
 import argparse
 import shutil
-import subprocess
 import sys
 from dataclasses import dataclass
 from datetime import datetime
@@ -28,22 +27,23 @@ from ernie_image_assets import (
     ensure_ernie_image_assets,
 )
 from image_gen_common import (
-    MIN_DIMENSION,
     OUTPUTS_DIR,
     PROMPTS_DIR,
     SPATIAL_MULTIPLE,
     ask,
+    execute_mflux,
     expected_output_paths,
     find_mflux_bin,
     fzf_pick,
+    normalize_resolution_text,
     order_prompt_choices,
+    parse_dimensions,
+    print_dry_run,
     read_prompt_text,
-    report_saved_outputs,
     resolve_existing_file,
     resolve_positive_int,
     resolve_seeds,
     sanitize_stem,
-    snap_to_multiple,
 )
 
 PROMPT_TEMPLATE_FILE = Path(__file__).resolve().parent / "prompt_templates" / "ernie" / "t2i.txt"
@@ -116,18 +116,9 @@ def select_prompt_file(cli_prompt_file: Optional[str]) -> Path:
 
 
 def parse_resolution(raw: str) -> Tuple[int, int]:
-    cleaned = raw.strip().lower().replace("*", "x").replace("×", "x")
-    if not cleaned:
+    if not normalize_resolution_text(raw):
         return DEFAULT_WIDTH, DEFAULT_HEIGHT
-    if "x" not in cleaned:
-        raise ValueError(f"解析度格式錯誤 '{raw}'，請輸入如 1024x1024 或 1280x720")
-    parts = cleaned.split("x")
-    if len(parts) != 2:
-        raise ValueError(f"解析度格式錯誤 '{raw}'，請輸入如 1024x1024")
-    width, height = int(parts[0].strip()), int(parts[1].strip())
-    if width < MIN_DIMENSION or height < MIN_DIMENSION:
-        raise ValueError(f"解析度長寬至少需 {MIN_DIMENSION} 以上")
-    return snap_to_multiple(width), snap_to_multiple(height)
+    return parse_dimensions(raw)
 
 
 
@@ -393,11 +384,7 @@ def run_cli(argv: Optional[Sequence[str]] = None) -> int:
     planned_outputs = expected_output_paths(settings.output_path, settings.seeds)
 
     if args.dry_run:
-        print("🧪 Dry-run command:")
-        print("   " + subprocess.list2cmdline(cmd))
-        for path in planned_outputs:
-            print(f"🖼️  Planned output: {path}")
-        return 0
+        return print_dry_run(cmd, planned_outputs)
 
     if settings.model_dir is not None and settings.repo_id is not None:
         ok = ensure_ernie_image_assets(
@@ -408,14 +395,7 @@ def run_cli(argv: Optional[Sequence[str]] = None) -> int:
         if not ok:
             raise SystemExit("ERNIE-Image-Turbo Q8 model download failed. See messages above.")
 
-    settings.output_path.parent.mkdir(parents=True, exist_ok=True)
-    print(f"🚀 Generating {len(settings.seeds)} image(s) -> {settings.output_path.parent} ...")
-
-    result = subprocess.run(cmd)
-    if result.returncode != 0:
-        raise SystemExit(result.returncode)
-
-    return report_saved_outputs(planned_outputs, settings.output_path)
+    return execute_mflux(cmd, planned_outputs, settings.output_path, f"Generating {len(settings.seeds)} image(s)")
 
 
 if __name__ == "__main__":

@@ -217,8 +217,8 @@ def test_copy_paths_to_clipboard_invokes_pbcopy_with_resolved_paths(tmp_path, mo
 
         return _Res()
 
-    monkeypatch.setattr(ernie_image_gen.shutil, "which", lambda name: "/usr/bin/pbcopy" if name == "pbcopy" else None)
-    monkeypatch.setattr(ernie_image_gen.subprocess, "run", fake_run)
+    monkeypatch.setattr(image_gen_common.shutil, "which", lambda name: "/usr/bin/pbcopy" if name == "pbcopy" else None)
+    monkeypatch.setattr(image_gen_common.subprocess, "run", fake_run)
 
     assert image_gen_common.copy_paths_to_clipboard([img1]) is True
     assert recorded["cmd"] == ["/usr/bin/pbcopy"]
@@ -253,7 +253,7 @@ def test_run_cli_copies_generated_image_path_to_clipboard(tmp_path, monkeypatch,
         return True
 
     monkeypatch.setattr(ernie_image_gen, "find_mflux_ernie_bin", lambda: "/fake/mflux")
-    monkeypatch.setattr(ernie_image_gen.subprocess, "run", fake_run)
+    monkeypatch.setattr(image_gen_common.subprocess, "run", fake_run)
     monkeypatch.setattr(image_gen_common, "copy_paths_to_clipboard", fake_copy)
 
     rc = ernie_image_gen.run_cli([
