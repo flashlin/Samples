@@ -1,0 +1,25 @@
+integrated_multimodal_description:
+Continue a 10-second, 16:9 live-action historical drama sequence set in late Eastern Han dynasty China, around 190 AD, inside a ruined mountain-god temple outside Chang'an in midwinter. The scene starts with a frail old farmer kneeling before the offering altar, having given up, his hands resting still on his knees. He hears a faint sound beneath the altar, parts the cobwebbed curtain, and discovers an abandoned one-year-old baby. The tone is bleak, quiet, and intimate, ending on the baby's unnervingly calm gaze.
+
+The old farmer is a thin East Asian man in his sixties with a deeply lined, wind-burned face, sunken cheeks, sparse gray stubble, and red-rimmed tired eyes wet with tears. His gray hair is tied in a loose, messy topknot with a strip of faded cloth. His back is badly hunched. He wears a ragged, patched hemp tunic over a thick but worn padded cotton jacket, frayed at the cuffs, tied with a rope belt.
+
+The baby is about one year old, with a round, pale, soft face, chubby cheeks, and a few wisps of fine black hair. The baby is wrapped in a small faded indigo cotton swaddle and lies on a bed of old straw in the dark space beneath the altar. The baby has large, dark, glistening eyes and does not cry or fuss; the gaze is steady, quiet, and strangely composed, far too calm for an infant.
+
+The temple is a small, abandoned Han-era shrine of rammed earth and dark timber. Part of the tiled roof has collapsed, letting in pale gray daylight and drifting dust. A crumbling clay statue of a Chinese mountain-god deity in Han-era robes and a tall official's headdress, with a long beard, not a Buddha, sits behind a weathered wooden offering altar. A torn, dust-gray cloth curtain hangs from the front edge of the wooden altar all the way down to the floor, fully hiding the dark space beneath it, and is draped with thick, clearly visible cobwebs. This altar curtain is always visible in every interior shot. Keep the palette cold and desaturated, with muted browns, grays, and dusty blues; the only warmth is the baby's pale face in the gray light.
+
+[Shot 1 | 00:00–00:02.5]
+Continue from the old farmer kneeling before the altar. He has given up: he slowly lowers both hands to his knees and stays still, the air in the temple clear and calm. He suddenly freezes. A faint rustle of cloth comes from beneath the altar. Close-up as his eyes shift downward toward the torn, cobwebbed altar curtain. The curtain stirs very slightly. Hold the silence for a beat.
+
+[Shot 2 | 00:02.5–00:06]
+Over-the-shoulder shot. His trembling hand reaches out and slowly parts the curtain, tearing through thick cobwebs. Dust drifts down. Gray light spills into the dark space beneath the altar, revealing a small swaddled shape on the old straw.
+
+[Shot 3 | 00:06–00:10]
+Reverse shot from under the altar, at the baby's eye level. The baby lies on the straw, swaddled in indigo cloth, and looks straight up at the old man with large dark eyes, perfectly still and silent. Slow push-in to an extreme close-up of the baby's eyes, which hold a calm, knowing, adult-like composure. End on the baby's steady gaze.
+
+Use natural, realistic motion at real speed with slow, restrained camera moves. No slow motion, freeze frames, or fantasy effects. Keep the old man's appearance and clothing consistent with the opening frame. Natural overcast light only. No text, subtitles, or watermarks.
+
+overall_soundscape:
+Howling north wind outside the temple, the creak of old roof timbers, the old man's shaky breathing, a faint rustle of cloth beneath the altar, the soft tearing of cobwebs as the curtain parts, then near-silence with only the distant wind as the baby is revealed.
+
+non_diegetic_music:
+N/A

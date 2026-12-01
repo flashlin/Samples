@@ -23,10 +23,13 @@
 
 ## Next Steps
 
-1. 提示詞已精簡到 414 tokens 並重跑（16:26，2 張 204 秒，無截斷警告）：`outputs/zimage_turbo_social_gaming_xmas_1600x624_20261201_162622_seed_42.png`、`_seed_43.png`。足球、聖誕樹背景、雪、金色光軌都出現。seed 43 看鏡頭、拉霸 087 正確（推薦）；seed 42 看手機、拉霸變成 0887。
-2. 等使用者看圖回饋。
+1. 使用者要求拉霸數字不要 087／0887（不吉利）。提示詞改成 888（預設），另在 session scratchpad 生 777 版比較；四張數字都正確：
+   - 888：`outputs/zimage_turbo_social_gaming_xmas_1600x624_20261201_163127_seed_42.png`、`_seed_43.png`
+   - 777：`outputs/zimage_turbo_social_gaming_xmas_777_1600x624_20261201_163444_seed_42.png`、`_seed_43.png`
+   - seed 43 看鏡頭、有金星（推薦 888 seed 43）；seed 42 看手機。
+2. 等使用者選定。
 
 ## Worktree State
 
-- 分支 `master`，本次程式改動已 commit 並 push。
+- 分支 `master`。未 commit：`prompts/prompt_zimage_social_gaming_xmas.txt`（087 → 888）、`plans/HANDOFF.md`。
 - 使用者原本就有的未 commit 檔：`prompts/prompt_ernie.txt`、`prompts/prompt_ernie_part1.txt`、`prompts/prompt_ernie_part2.txt`（不要動）。

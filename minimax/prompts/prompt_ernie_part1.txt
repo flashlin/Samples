@@ -1,0 +1,23 @@
+integrated_multimodal_description:
+Create a 10-second, 16:9 live-action historical drama sequence set in late Eastern Han dynasty China, around 190 AD, on a barren hillside outside the city of Chang'an in midwinter. A frail old farmer walks into a ruined mountain-god temple, kneels before the offering altar, and tries to light a single stick of incense while praying in grief. The tone is bleak, quiet, and intimate. Only the old farmer appears in this sequence.
+
+The old farmer is a thin East Asian man in his sixties with a deeply lined, wind-burned face, sunken cheeks, sparse gray stubble, and red-rimmed tired eyes. His gray hair is tied in a loose, messy topknot with a strip of faded cloth. His back is badly hunched, and he limps on his right leg. He wears a ragged, patched hemp tunic over a thick but worn padded cotton jacket, frayed at the cuffs, tied with a rope belt, with straw sandals wrapped in cloth strips. He carries a small bamboo basket half-filled with wilted, moldy wild greens.
+
+The temple is a small, abandoned Han-era shrine of rammed earth and dark timber. Part of the tiled roof has collapsed, letting in pale gray daylight and drifting dust. A crumbling clay statue of a Chinese mountain-god deity in Han-era robes and a tall official's headdress, with a long beard, not a Buddha, sits behind a weathered wooden offering altar, its paint flaked away. A torn, dust-gray cloth curtain hangs from the front edge of the wooden altar all the way down to the floor, fully hiding the dark space beneath it, and is draped with thick, clearly visible cobwebs. This altar curtain is always visible in every interior shot. The altar top is bare and dusty, holding only a small cracked clay bowl of cold gray ash. Dry leaves and straw blow across the packed-earth floor. Outside, the hills are bare and brown under an overcast sky, with leafless trees bending in a strong north wind. Keep the palette cold and desaturated, with muted browns, grays, and dusty blues; the only warmth comes from a few tiny sparks that vanish instantly.
+
+[Shot 1 | 00:00–00:03.5]
+The very first frame is this outdoor view. Open on an extreme wide shot of a desolate brown hillside under a heavy gray sky. Strong north wind bends the bare trees and drives dust and dry grass across the frame. The small ruined temple sits halfway up the slope. The old farmer limps slowly up a narrow dirt path toward it, hunched against the wind, clutching his basket and his jacket collar. Hold steady on the wide view.
+
+[Shot 2 | 00:03.5–00:07]
+Inside the temple, from a low angle near the floor, the old farmer steps through the broken doorway, silhouetted against the pale light. Dust swirls in the shafts of light from the collapsed roof. He sets the basket down, kneels stiffly before the offering altar, and pulls a single short, broken incense stick from inside his jacket. Slow, gentle push-in.
+
+[Shot 3 | 00:07–00:10]
+Medium close-up from the side, the cobwebbed altar curtain hanging to the floor clearly visible right beside him. He strikes a flint with shaking, cracked fingers. A few tiny orange sparks vanish instantly in the draft; nothing catches, and the thin broken stick in his other hand stays cold and plain. His lips move in a silent, bitter prayer, his eyes wet with grief and anger as he looks up at the faded mountain-god statue. Tears run down the deep lines of his face. End on him kneeling in front of the cobwebbed altar curtain, flint in one hand and the cold broken stick in the other, still facing the altar.
+
+Use natural, realistic motion at real speed with slow, restrained camera moves. No slow motion, freeze frames, or fantasy effects. Keep the old man's hunched posture, limp, and clothing consistent across all shots. Natural overcast light only. No text, subtitles, or watermarks.
+
+overall_soundscape:
+Howling north wind outside the temple, dry grass and leaves scraping across the ground, the creak of old roof timbers, the old man's labored breathing and shuffling steps, the soft thud of the basket set down, the click of flint and the tiny crackle of dying sparks, and his faint, trembling breath as he prays.
+
+non_diegetic_music:
+N/A
