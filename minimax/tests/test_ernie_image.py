@@ -5,6 +5,7 @@ import pytest
 
 import ernie_image_assets
 import ernie_image_gen
+import image_gen_common
 
 
 def _populate_valid_ernie_dir(model_dir: Path) -> None:
@@ -219,11 +220,11 @@ def test_copy_paths_to_clipboard_invokes_pbcopy_with_resolved_paths(tmp_path, mo
     monkeypatch.setattr(ernie_image_gen.shutil, "which", lambda name: "/usr/bin/pbcopy" if name == "pbcopy" else None)
     monkeypatch.setattr(ernie_image_gen.subprocess, "run", fake_run)
 
-    assert ernie_image_gen.copy_paths_to_clipboard([img1]) is True
+    assert image_gen_common.copy_paths_to_clipboard([img1]) is True
     assert recorded["cmd"] == ["/usr/bin/pbcopy"]
     assert recorded["input"] == str(img1.resolve())
 
-    assert ernie_image_gen.copy_paths_to_clipboard([img1, img2]) is True
+    assert image_gen_common.copy_paths_to_clipboard([img1, img2]) is True
     assert recorded["input"] == f"{img1.resolve()}\n{img2.resolve()}"
 
 
@@ -253,7 +254,7 @@ def test_run_cli_copies_generated_image_path_to_clipboard(tmp_path, monkeypatch,
 
     monkeypatch.setattr(ernie_image_gen, "find_mflux_ernie_bin", lambda: "/fake/mflux")
     monkeypatch.setattr(ernie_image_gen.subprocess, "run", fake_run)
-    monkeypatch.setattr(ernie_image_gen, "copy_paths_to_clipboard", fake_copy)
+    monkeypatch.setattr(image_gen_common, "copy_paths_to_clipboard", fake_copy)
 
     rc = ernie_image_gen.run_cli([
         "--prompt-file",
@@ -268,4 +269,4 @@ def test_run_cli_copies_generated_image_path_to_clipboard(tmp_path, monkeypatch,
     assert len(copied["paths"]) == 1
     assert copied["paths"][0].parent == out_dir.resolve()
     assert copied["paths"][0].is_file()
-    assert "已將圖檔完整路徑複製到剪貼簿" in capsys.readouterr().out
+    assert "Copied image path to clipboard" in capsys.readouterr().out

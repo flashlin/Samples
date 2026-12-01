@@ -13,8 +13,6 @@ Features:
 from __future__ import annotations
 
 import argparse
-import random
-import re
 import shutil
 import subprocess
 import sys
@@ -29,10 +27,25 @@ from ernie_image_assets import (
     MODELS_DIR,
     ensure_ernie_image_assets,
 )
+from image_gen_common import (
+    MIN_DIMENSION,
+    OUTPUTS_DIR,
+    PROMPTS_DIR,
+    SPATIAL_MULTIPLE,
+    ask,
+    expected_output_paths,
+    find_mflux_bin,
+    fzf_pick,
+    order_prompt_choices,
+    read_prompt_text,
+    report_saved_outputs,
+    resolve_existing_file,
+    resolve_positive_int,
+    resolve_seeds,
+    sanitize_stem,
+    snap_to_multiple,
+)
 
-ROOT_DIR = Path(__file__).resolve().parent.parent
-PROMPTS_DIR = ROOT_DIR / "prompts"
-OUTPUTS_DIR = ROOT_DIR / "outputs"
 PROMPT_TEMPLATE_FILE = Path(__file__).resolve().parent / "prompt_templates" / "ernie" / "t2i.txt"
 
 PROMPT_PREFIX = "prompt_ernie_"
@@ -42,8 +55,6 @@ DEFAULT_WIDTH = 1024
 DEFAULT_HEIGHT = 1024
 DEFAULT_STEPS = 8
 DEFAULT_COUNT = 1
-SPATIAL_MULTIPLE = 16
-MIN_DIMENSION = 256
 
 
 @dataclass(frozen=True)
@@ -65,26 +76,8 @@ class ErnieRunSettings:
     timestamp: str
 
 
-def fzf_pick(options: List[str], prompt: str) -> str:
-    if shutil.which("fzf") is None:
-        raise SystemExit("fzf not found. Install it with: brew install fzf")
-    result = subprocess.run(
-        ["fzf", f"--prompt={prompt} ", "--height=40%", "--reverse", "--no-multi"],
-        input="\n".join(options),
-        stdout=subprocess.PIPE,
-        text=True,
-    )
-    choice = result.stdout.strip()
-    if result.returncode != 0 or not choice:
-        raise SystemExit("Cancelled.")
-    return choice
 
 
-def resolve_existing_file(raw_path: str) -> Path:
-    path = Path(raw_path).expanduser().resolve()
-    if not path.is_file():
-        raise SystemExit(f"File not found: {path}")
-    return path
 
 
 def ensure_default_prompt() -> Path:
@@ -104,12 +97,8 @@ def ensure_default_prompt() -> Path:
 
 
 def list_prompt_choices() -> List[str]:
-    candidates = sorted(p.name for p in PROMPTS_DIR.glob("*.txt"))
-    default_first = [DEFAULT_PROMPT_NAME] if DEFAULT_PROMPT_NAME in candidates else []
-    others = [name for name in candidates if name != DEFAULT_PROMPT_NAME]
-    own = [name for name in others if name.startswith(PROMPT_PREFIX)]
-    rest = [name for name in others if not name.startswith(PROMPT_PREFIX)]
-    return default_first + own + rest
+    names = (p.name for p in PROMPTS_DIR.glob("*.txt"))
+    return order_prompt_choices(names, DEFAULT_PROMPT_NAME, PROMPT_PREFIX)
 
 
 def select_prompt_file(cli_prompt_file: Optional[str]) -> Path:
@@ -122,16 +111,8 @@ def select_prompt_file(cli_prompt_file: Optional[str]) -> Path:
     return PROMPTS_DIR / fzf_pick(choices, "Prompt file>")
 
 
-def read_prompt_text(prompt_path: Path) -> str:
-    text = prompt_path.read_text(encoding="utf-8").strip()
-    if not text:
-        raise SystemExit(f"Prompt file is empty: {prompt_path}")
-    return text
 
 
-def snap_to_multiple(value: int, multiple: int = SPATIAL_MULTIPLE) -> int:
-    snapped = int(round(value / multiple)) * multiple
-    return max(MIN_DIMENSION, snapped)
 
 
 def parse_resolution(raw: str) -> Tuple[int, int]:
@@ -149,14 +130,6 @@ def parse_resolution(raw: str) -> Tuple[int, int]:
     return snap_to_multiple(width), snap_to_multiple(height)
 
 
-def ask(question: str, default: str, non_interactive: bool) -> str:
-    if non_interactive:
-        return default
-    try:
-        answer = input(f"👉 {question} [{default}]: ").strip()
-    except EOFError:
-        answer = ""
-    return answer or default
 
 
 def resolve_resolution(cli_resolution: Optional[str], non_interactive: bool) -> Tuple[int, int]:
@@ -172,35 +145,10 @@ def resolve_resolution(cli_resolution: Optional[str], non_interactive: bool) -> 
         raise SystemExit(str(exc)) from exc
 
 
-def resolve_positive_int(
-    cli_value: Optional[int],
-    question: str,
-    default: int,
-    non_interactive: bool,
-    label: str,
-) -> int:
-    if cli_value is not None:
-        value = cli_value
-    else:
-        raw = ask(question, str(default), non_interactive)
-        try:
-            value = int(raw)
-        except ValueError as exc:
-            raise SystemExit(f"{label} must be an integer, got: {raw!r}") from exc
-    if value < 1:
-        raise SystemExit(f"{label} must be >= 1, got: {value}")
-    return value
 
 
-def resolve_seeds(cli_seed: Optional[int], count: int) -> List[int]:
-    if cli_seed is not None:
-        return [cli_seed + idx for idx in range(count)]
-    return [random.randint(1, 2**31 - 1) for _ in range(count)]
 
 
-def sanitize_stem(stem: str) -> str:
-    cleaned = re.sub(r"[^A-Za-z0-9._-]+", "_", stem).strip("._-")
-    return cleaned or "prompt"
 
 
 def build_output_path(
@@ -214,13 +162,6 @@ def build_output_path(
     return output_dir / f"ernie_turbo_{stem}_{width}x{height}_{timestamp}.png"
 
 
-def expected_output_paths(base_output: Path, seeds: Sequence[int]) -> List[Path]:
-    if len(seeds) <= 1:
-        return [base_output]
-    return [
-        base_output.with_stem(f"{base_output.stem}_seed_{seed}")
-        for seed in seeds
-    ]
 
 
 def _is_hf_repo_id(spec: str) -> bool:
@@ -271,19 +212,7 @@ def resolve_model_target(
 
 
 def find_mflux_ernie_bin() -> str:
-    candidates = [
-        ROOT_DIR / ".venv" / "bin" / "mflux-generate-ernie-image-turbo",
-        ROOT_DIR / "bin" / "mflux-generate-ernie-image-turbo",
-    ]
-    for path in candidates:
-        if path.is_file():
-            return str(path)
-    found = shutil.which("mflux-generate-ernie-image-turbo")
-    if found:
-        return found
-    raise SystemExit(
-        "mflux-generate-ernie-image-turbo not found. Run ./setup.sh to install mflux."
-    )
+    return find_mflux_bin("mflux-generate-ernie-image-turbo")
 
 
 def build_mflux_command(settings: ErnieRunSettings, mflux_bin: Optional[str] = None) -> List[str]:
@@ -453,16 +382,6 @@ def describe_settings(settings: ErnieRunSettings) -> str:
     return "📐 " + ", ".join(parts)
 
 
-def copy_paths_to_clipboard(paths: Sequence[Path]) -> bool:
-    """Copy absolute path(s) of generated image file(s) to the macOS clipboard via pbcopy."""
-    if not paths:
-        return False
-    pbcopy_bin = shutil.which("pbcopy")
-    if pbcopy_bin is None:
-        return False
-    text = "\n".join(str(p.resolve()) for p in paths)
-    result = subprocess.run([pbcopy_bin], input=text, text=True, check=False)
-    return result.returncode == 0
 
 
 def run_cli(argv: Optional[Sequence[str]] = None) -> int:
@@ -496,23 +415,7 @@ def run_cli(argv: Optional[Sequence[str]] = None) -> int:
     if result.returncode != 0:
         raise SystemExit(result.returncode)
 
-    saved = [p for p in planned_outputs if p.is_file()]
-    if not saved:
-        print(f"⚠️  Generation finished, expected output not found at {settings.output_path}")
-        return 1
-
-    for path in saved:
-        size_mb = path.stat().st_size / (1024 * 1024)
-        print(f"🎉 Done: {path} ({size_mb:.2f} MB)")
-
-    if copy_paths_to_clipboard(saved):
-        if len(saved) == 1:
-            print(f"📋 已將圖檔完整路徑複製到剪貼簿: {saved[0].resolve()}")
-        else:
-            print(f"📋 已將 {len(saved)} 個圖檔完整路徑複製到剪貼簿")
-    else:
-        print("⚠️  無法複製路徑到剪貼簿（未找到 pbcopy 或剪貼簿不可用）")
-    return 0
+    return report_saved_outputs(planned_outputs, settings.output_path)
 
 
 if __name__ == "__main__":
