@@ -136,8 +136,16 @@ prepend_zsh_completions_setup() {
     fi
 }
 
+append_zsh_completion_menu() {
+    if ! grep -q "^zstyle ':completion:\*' menu" "$ZSHRC"; then
+        echo "Adding completion menu setup to $ZSHRC..."
+        printf "\n# completion menu\nzstyle ':completion:*' menu select\n" >> "$ZSHRC"
+    fi
+}
+
 remove_group_write_rejected_by_compinit
 prepend_zsh_completions_setup
+append_zsh_completion_menu
 append_zsh_plugin_source zsh-autosuggestions
 append_zsh_plugin_source zsh-syntax-highlighting
 
