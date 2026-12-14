@@ -1,9 +1,14 @@
 #!/bin/bash
 
 # 詢問使用者家目錄路徑（用於 install.py 中的 alias 路徑）
-DEFAULT_BASE_PATH="/Users/flash/"
-read -r -p "請輸入使用者家目錄路徑 [預設: $DEFAULT_BASE_PATH]: " BASE_PATH
-BASE_PATH="${BASE_PATH:-$DEFAULT_BASE_PATH}"
+DEFAULT_BASE_PATH="$HOME/"
+while true; do
+    read -r -p "請輸入使用者家目錄路徑 [預設: $DEFAULT_BASE_PATH]: " BASE_PATH
+    BASE_PATH="${BASE_PATH:-$DEFAULT_BASE_PATH}"
+    BASE_PATH="${BASE_PATH/#\~/$HOME}"
+    [ -d "$BASE_PATH" ] && break
+    echo "Directory does not exist: $BASE_PATH"
+done
 # 確保結尾有 /
 [[ "$BASE_PATH" != */ ]] && BASE_PATH="$BASE_PATH/"
 echo "使用路徑: $BASE_PATH"
