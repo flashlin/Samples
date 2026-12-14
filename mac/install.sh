@@ -91,6 +91,7 @@ brew_install_if_missing fzf
 brew_install_if_missing pnpm
 brew_install_if_missing bun oven-sh/bun/bun
 brew_formula_install_if_missing zsh-autosuggestions
+brew_formula_install_if_missing zsh-completions
 brew_formula_install_if_missing zsh-syntax-highlighting
 
 # 檢查並設置 ~/.zshrc 以啟用 zoxide (使用 j 作為快速指令)
@@ -105,16 +106,33 @@ eval "$(zoxide init zsh --cmd j)"
 EOF
 fi
 
+BREW_SHARE_DIR="$(brew --prefix)/share"
+
 append_zsh_plugin_source() {
     local plugin="$1"
-    local plugin_file
-    plugin_file="$(brew --prefix)/share/$plugin/$plugin.zsh"
+    local plugin_file="$BREW_SHARE_DIR/$plugin/$plugin.zsh"
     if ! grep -q "$plugin.zsh" "$ZSHRC"; then
         echo "正在將 $plugin 設定加入 $ZSHRC..."
         printf '\n# %s\nsource %s\n' "$plugin" "$plugin_file" >> "$ZSHRC"
     fi
 }
 
+remove_group_write_rejected_by_compinit() {
+    chmod go-w "$BREW_SHARE_DIR"
+}
+
+prepend_zsh_completions_setup() {
+    if ! grep -q 'share/zsh-completions' "$ZSHRC"; then
+        echo "Adding zsh-completions setup to $ZSHRC..."
+        local original_content
+        original_content="$(cat "$ZSHRC")"
+        printf '# zsh-completions\nFPATH="%s:$FPATH"\nautoload -Uz compinit\ncompinit\n\n%s\n' \
+            "$BREW_SHARE_DIR/zsh-completions" "$original_content" > "$ZSHRC"
+    fi
+}
+
+remove_group_write_rejected_by_compinit
+prepend_zsh_completions_setup
 append_zsh_plugin_source zsh-autosuggestions
 append_zsh_plugin_source zsh-syntax-highlighting
 
